@@ -1,0 +1,50 @@
+.settings-panel fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.settings-row, .settings-save {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 24px;
+  padding: clamp(18px, 2vw, 28px);
+}
+
+.settings-row + .settings-row, .settings-save {
+  border-top: 1px solid var(--border);
+}
+
+.settings-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.settings-group h2 { font-size: 16px; font-weight: 600; }
+.settings-group :is(h2, p, .field), .settings-qr p { margin: 0; }
+.settings-group :is(small, .muted, summary, dl) { font-size: 13px; line-height: 1.55; }
+.settings-group summary { color: var(--text-muted); width: fit-content; cursor: pointer; }
+.settings-group summary:is(:hover, :focus-visible) { color: var(--text); }
+.settings-group dl { margin: 8px 0 0; }
+.settings-group dt { color: var(--text-muted); }
+.settings-group dd { margin: 0 0 6px; font-family: var(--mono); }
+.settings-group input[type="number"] { width: min(100%, 9rem); }
+.settings-error { color: var(--rose); }
+.settings-save { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.settings-save .actions { margin-inline-start: auto; }
+.settings-qr { display: grid; justify-items: center; gap: 16px; overflow-wrap: anywhere; }
+.settings-qr img { padding: 12px; background: #fff; border-radius: 6px; max-width: 100%; height: auto; }
+
+@media (max-width: 1080px) {
+  .settings-group summary { min-height: 44px; padding-block: 12px; }
+}
+
+@media (max-width: 720px) {
+  .settings-row { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+  .settings-panel .actions, .settings-panel .btn { width: 100%; }
+}

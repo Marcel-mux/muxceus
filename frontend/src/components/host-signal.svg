@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 64" fill="none">
+  <defs>
+    <path id="wave" d="M-5 6C54 1 64 67 130 24S192 9 210 19" stroke="white" stroke-width="1"/>
+    <g id="bundle">
+      <use href="#wave"/>
+      <use href="#wave" transform="translate(0 4) skewY(-1)"/>
+      <use href="#wave" transform="translate(0 8) skewY(-2)"/>
+      <use href="#wave" transform="translate(0 12) skewY(-3)"/>
+      <use href="#wave" transform="translate(0 16) skewY(-4)"/>
+      <use href="#wave" transform="translate(0 20) skewY(-5)"/>
+    </g>
+  </defs>
+  <use href="#bundle"/>
+  <use href="#bundle" transform="translate(0 25) skewY(-6)" opacity=".65"/>
+  <use href="#bundle" transform="translate(0 50) skewY(-12)" opacity=".35"/>
+</svg>

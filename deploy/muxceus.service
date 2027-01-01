@@ -1,0 +1,24 @@
+[Unit]
+Description=Muxceus - Self-Hosted Observability & Guarded Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/muxceus
+EnvironmentFile=-/opt/muxceus/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=MUXCEUS_HOST=127.0.0.1
+Environment=MUXCEUS_PORT=8090
+# Set XDG_RUNTIME_DIR/DBUS_SESSION_BUS_ADDRESS only if you manage --user systemd units.
+# Environment=XDG_RUNTIME_DIR=/run/user/1000
+# Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+ExecStart=/opt/muxceus/.venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8090 --no-access-log
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

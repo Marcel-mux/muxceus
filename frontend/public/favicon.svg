@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect width="256" height="256" rx="42" fill="#19231a"/>
+  <!-- Slightly wider gaps keep the crosshair open at browser-tab sizes. -->
+  <g fill="#b4ff55">
+    <path d="M76 24 118 66 94 90 76 72 52 96V160L76 184 94 166 118 190 76 232 16 176V80Z"/>
+    <path d="M180 24 138 66 162 90 180 72 204 96V160L180 184 162 166 138 190 180 232 240 176V80Z"/>
+    <path fill-rule="evenodd" d="M128 84 172 128 128 172 84 128ZM128 110 110 128 128 146 146 128Z"/>
+  </g>
+</svg>
