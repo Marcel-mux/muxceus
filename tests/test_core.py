@@ -76,6 +76,7 @@ def test_sensitive_and_ignore_classifiers():
     assert is_ignored_path(f"{home}/.t3/userdata/usage-summary-cache-v1.json")
     assert is_ignored_path(f"{home}/.t3/userdata/usage-antigravity-cache-v1.json")
     assert is_ignored_path(f"{home}/.config/google-chrome-for-testing/Crash Reports/settings.dat")
+    assert is_ignored_path(f"{home}/.config/google-chrome-for-testing-headless/scoped_dir123/Default/Preferences")
     assert not is_ignored_path(f"{home}/projects/muxceus/README.md")
     assert not is_ignored_path(f"{home}/.hermes/config.yaml")
     assert not is_ignored_path(f"{home}/.hermes/.env")

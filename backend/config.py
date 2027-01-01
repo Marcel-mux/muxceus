@@ -165,6 +165,7 @@ DEFAULT_IGNORE_SUBSTRINGS = [
     f"{_HOME_STR}/.gemini/antigravity-cli/cache/",
     f"{_HOME_STR}/.gemini/antigravity-cli/mcp/",
     f"{_HOME_STR}/.config/google-chrome-for-testing/Crash Reports/",
+    f"{_HOME_STR}/.config/google-chrome-for-testing-headless/",
     f"{_HOME_STR}/.codex/cache/",
     f"{_HOME_STR}/.codex/tmp/",
     f"{_HOME_STR}/.codex/log/",
