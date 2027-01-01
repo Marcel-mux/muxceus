@@ -2,6 +2,7 @@ export type PageKey =
   | "overview"
   | "live"
   | "agents"
+  | "projects"
   | "gateways"
   | "devices"
   | "files"
@@ -170,4 +171,45 @@ export interface SnapshotStats {
   total_orig_bytes: number;
   total_gz_bytes: number;
   quota_bytes: number;
+}
+
+export interface ProjectGitInfo {
+  is_repo: boolean;
+  branch: string | null;
+  dirty_count: number;
+  last_commit_at: string | null;
+}
+
+export interface ProjectRecord {
+  key: string;
+  filter_key: string;
+  name: string;
+  path: string;
+  location: "workspace" | "nested" | "t3" | "external" | string;
+  exists: boolean;
+  status: "active" | "idle" | "missing" | string;
+  sources: string[];
+  has_t3: boolean;
+  git: ProjectGitInfo | null;
+  events: number;
+  agent_events: number;
+  file_changes: number;
+  alerts: number;
+  last_activity_ts: string | null;
+  last_activity_ms: number;
+}
+
+export interface ProjectsResponse {
+  days: number;
+  summary: {
+    total: number;
+    active: number;
+    idle: number;
+    missing: number;
+    dirty_git: number;
+    in_t3: number;
+    system_buckets: number;
+    system_events: number;
+  };
+  projects: ProjectRecord[];
 }

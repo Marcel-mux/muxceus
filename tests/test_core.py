@@ -68,16 +68,22 @@ def test_sensitive_and_ignore_classifiers():
     assert is_ignored_path(f"{home}/.hermes/cron/ticker_heartbeat")
     assert is_ignored_path(f"{home}/.hermes/runtime/provider-plugins/owned-abc/plugin.py")
     assert is_ignored_path(f"{home}/.hermes/installs/8a4017c4cabfe15f/leases/environments/env1")
+    assert is_ignored_path(f"{home}/.hermes/.space-probe-1798735349")
     assert is_ignored_path(f"{home}/.t3/caches/codex_123.json")
     assert is_ignored_path(f"{home}/.t3/userdata/providers/codex/codex_123/shadow/packages/auto-update-version.tmp.2176525")
+    assert is_ignored_path(f"{home}/.t3/userdata/usage/codex-samples/sample-1.jsonl")
     assert is_ignored_path(f"{home}/.t3/userdata/secrets/environment-uptime.bin")
     assert is_ignored_path(f"{home}/.t3/userdata/secrets/dpop-proof-abc123")
     assert is_ignored_path(f"{home}/.t3/userdata/usage-scan-cache-v23.json")
+    assert is_ignored_path(f"{home}/.t3/userdata/usage-scan-cache-v23.json.changes")
+    assert is_ignored_path(f"{home}/.t3/userdata/usage-antigravity-cache-v2.json.changes")
     assert is_ignored_path(f"{home}/.t3/userdata/usage-summary-cache-v1.json")
     assert is_ignored_path(f"{home}/.t3/userdata/usage-antigravity-cache-v1.json")
     assert is_ignored_path(f"{home}/.config/google-chrome-for-testing/Crash Reports/settings.dat")
     assert is_ignored_path(f"{home}/.config/google-chrome-for-testing-headless/scoped_dir123/Default/Preferences")
     assert not is_ignored_path(f"{home}/projects/muxceus/README.md")
+    assert not is_ignored_path(f"{home}/projects/demo/space-probe-notes.md")
+    assert not is_ignored_path(f"{home}/projects/demo/config.json.changes")
     assert not is_ignored_path(f"{home}/.hermes/config.yaml")
     assert not is_ignored_path(f"{home}/.hermes/.env")
     assert not is_ignored_path(f"{home}/.t3/userdata/secrets/api-key.json")
@@ -226,3 +232,22 @@ def test_api_auth_gate_and_ip_block(monkeypatch):
 
         # Health endpoint rejects forwarded external IP
         assert client.get("/api/health", headers={"X-Forwarded-For": "198.51.100.99"}).status_code == 403
+
+        # PWA assets follow IP allowlist and return proper MIME/cache headers when present.
+        assert client.get("/manifest.webmanifest", headers={"X-Forwarded-For": "198.51.100.99"}).status_code == 403
+        assert client.get("/sw.js", headers={"X-Forwarded-For": "198.51.100.99"}).status_code == 403
+        dist_dir = Path(td) / "dist"
+        dist_dir.mkdir()
+        (dist_dir / "manifest.webmanifest").write_text('{"name":"Muxceus"}', encoding="utf-8")
+        (dist_dir / "sw.js").write_text("self.addEventListener('fetch', () => {});", encoding="utf-8")
+        monkeypatch.setattr(app_mod, "FRONTEND_DIST", dist_dir)
+        r_manifest = client.get("/manifest.webmanifest", headers={"X-Forwarded-For": "192.0.2.10"})
+        assert r_manifest.status_code == 200
+        assert r_manifest.headers["content-type"].startswith("application/manifest+json")
+        assert "no-cache" in r_manifest.headers.get("cache-control", "")
+        assert "manifest-src 'self'" in r_manifest.headers.get("content-security-policy", "")
+        r_sw = client.get("/sw.js", headers={"X-Forwarded-For": "192.0.2.10"})
+        assert r_sw.status_code == 200
+        assert r_sw.headers["content-type"].startswith("text/javascript")
+        assert "no-cache" in r_sw.headers.get("cache-control", "")
+        assert r_sw.headers.get("service-worker-allowed") == "/"

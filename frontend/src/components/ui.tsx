@@ -1,4 +1,6 @@
 import { useLayoutEffect, useId, useRef, type ReactNode } from "react";
+import { Brand } from "./Brand";
+import "./loading.css";
 import { CircleAlert, RefreshCw, X } from "lucide-react";
 
 const dateFormat = new Intl.DateTimeFormat("en-GB", {
@@ -32,10 +34,26 @@ export function PageHeader({ title, subtitle, actions }: { title: string; subtit
   );
 }
 
+function LoadingMark() {
+  return <span className="loading-mark" aria-hidden="true"><Brand markOnly /></span>;
+}
+
+// Reserve the original button label's footprint while the mark is showing.
+export function BusyLabel({ pending, children }: { pending?: string; children: ReactNode }) {
+  if (!pending) return <>{children}</>;
+  return <>
+    <span className="busy-placeholder" aria-hidden="true">{children}</span>
+    <span className="sr-only">{pending}</span>
+    <LoadingMark />
+  </>;
+}
+
 export function RefreshButton({ loading, onClick }: { loading: boolean; onClick: () => void }) {
   return (
     <button type="button" className="btn refresh" onClick={onClick} disabled={loading} aria-label={loading ? "Updating…" : "Refresh"}>
-      <RefreshCw size={15} aria-hidden="true" /> <span>{loading ? "Updating…" : "Refresh"}</span>
+      <BusyLabel pending={loading ? "Updating…" : undefined}>
+        <RefreshCw size={15} aria-hidden="true" /> <span className="refresh-label">Refresh</span>
+      </BusyLabel>
     </button>
   );
 }
@@ -50,7 +68,12 @@ export function LoadState({ loading, error, retry, label }: {
       <button className="btn btn-sm" onClick={retry}>Try again</button>
     </div>
   );
-  return loading ? <div className="loading-state muted" role="status">Loading {label}…</div> : null;
+  return loading ? (
+    <div className="loading-state" role="status">
+      <LoadingMark />
+      <span className="sr-only">Loading {label}…</span>
+    </div>
+  ) : null;
 }
 
 export function EmptyState({ title, detail }: { title: string; detail?: string }) {
@@ -134,7 +157,7 @@ export function ConfirmModal({
     <Modal title={title} busy={busy} onClose={onCancel} footer={<>
       <button type="button" className="btn" onClick={onCancel} disabled={busy}>Cancel</button>
       <button type="button" className={`btn ${danger ? "btn-danger" : "btn-primary"}`} onClick={onConfirm} disabled={busy}>
-        {busy ? "Working…" : confirmLabel}
+        <BusyLabel pending={busy ? "Working…" : undefined}>{confirmLabel}</BusyLabel>
       </button>
     </>}>
       <p>{description}</p>

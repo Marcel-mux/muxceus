@@ -1,14 +1,15 @@
 import { useState } from "react";
 import {
   Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, ArrowUpFromLine, Bell, Blocks, ChevronRight,
-  Coins, Cpu, Database, FileDiff, Folder, HardDrive, MemoryStick, Server, type LucideIcon,
+  Coins, Cpu, Database, FileDiff, Folder, HardDrive, MemoryStick, type LucideIcon,
 } from "lucide-react";
 import { useResource } from "../api";
 import { useRollingNumber } from "../components/RollingNumber";
-import { EmptyState, LoadState, PageHeader, RefreshButton, fmtBytes, fmtNum } from "../components/ui";
+import { PeriodControls, useTabIndicator } from "../components/TabIndicator";
+import { EmptyState, LoadState, PageHeader, fmtBytes, fmtNum } from "../components/ui";
 import { EventList } from "../components/EventList";
 import type { DiscordStatus, SnapshotStats, TrackEvent, UnitStatus } from "../types";
-import { ActivityChart, AgentHeatmap, Gauge, compact, periodLabel, type Bucket } from "./OverviewCharts";
+import { ActivityChart, AgentHeatmap, compact, periodLabel, type Bucket } from "./OverviewCharts";
 import "./overview.css";
 
 interface Capacity {
@@ -20,6 +21,20 @@ interface HostTelemetryData {
   cpu_percent: number | null;
   ram: Capacity | null;
   storage: Capacity | null;
+}
+
+interface TopModelItem {
+  model: string;
+  provider: string;
+  calls: number;
+  tokens: number;
+}
+
+interface ModelShareSummary {
+  top: TopModelItem[];
+  others: { count: number; calls: number; tokens: number } | null;
+  total_tokens: number;
+  total_calls: number;
 }
 
 interface OverviewData {
@@ -38,7 +53,8 @@ interface OverviewData {
   };
   units_summary: { active: number; total: number; units: UnitStatus[] };
   host_telemetry?: HostTelemetryData;
-  top_models: { model: string; provider: string; calls: number; tokens: number }[];
+  model_share_summary?: ModelShareSummary;
+  top_models: TopModelItem[];
   top_projects: { project: string; events: number }[];
   heatmap: Record<Exclude<keyof Bucket, "bucket_ms">, number[]>;
   activity_series: Bucket[];
@@ -85,13 +101,15 @@ function MetricCard({ label, count, prior, days, metricKey, Icon, selected, onSe
 }
 
 function Metrics({ data, index, select }: { data: OverviewData; index: number; select: (index: number) => void }) {
-  return <div className="metrics" role="group" aria-label="Chart metric">
+  const { containerRef, indicatorRef } = useTabIndicator<HTMLDivElement>(index, 'button[aria-pressed="true"]', data.days);
+  return <div className="metrics" role="group" aria-label="Chart metric" ref={containerRef}>
     {metrics.map(([key, label, field, Icon], i) => {
       const count = data.period_totals[field];
       const prior = data.previous_activity_series.reduce((sum, h) => sum + h[key], 0);
       return <MetricCard key={key} metricKey={key} label={label} count={count} prior={prior}
         days={data.days} Icon={Icon} selected={i === index} onSelect={() => select(i)} />;
     })}
+    <span className="tab-indicator metric-indicator" aria-hidden="true" ref={indicatorRef} />
   </div>;
 }
 
@@ -125,10 +143,134 @@ function HostTelemetry({ data }: { data?: HostTelemetryData }) {
   </section>;
 }
 
+function deriveModelSummary(data: OverviewData): ModelShareSummary {
+  if (data.model_share_summary) return data.model_share_summary;
+  const sorted = [...data.top_models].sort((a, b) => (b.tokens - a.tokens) || (b.calls - a.calls));
+  const top = sorted.slice(0, 3);
+  const rest = sorted.slice(3);
+  const topTokens = top.reduce((sum, m) => sum + m.tokens, 0);
+  const totalFromTotals = data.period_totals.input_tokens + (data.period_totals.cached_input_tokens ?? 0) + data.period_totals.output_tokens;
+  const totalTokens = Math.max(totalFromTotals, sorted.reduce((sum, m) => sum + m.tokens, 0));
+  const otherTokens = Math.max(0, totalTokens - topTokens);
+  const otherCalls = rest.reduce((sum, m) => sum + m.calls, 0);
+  return {
+    top,
+    others: rest.length > 0 || otherTokens > 0
+      ? { count: rest.length, calls: otherCalls, tokens: otherTokens }
+      : null,
+    total_tokens: totalTokens,
+    total_calls: sorted.reduce((sum, m) => sum + m.calls, 0),
+  };
+}
+
+function fmtSharePct(amount: number, total: number): string {
+  if (!total) return "0%";
+  const pct = 100 * amount / total;
+  if (pct > 0 && pct < 1) return "<1%";
+  return `${Math.round(pct)}%`;
+}
+
+function ModelActivityCard({ data }: { data: OverviewData }) {
+  const summary = deriveModelSummary(data);
+  const totalTokens = summary.total_tokens;
+  const displayedTokens = useRollingNumber(totalTokens, 420);
+  const [selection, select] = useState<string | null>(null);
+  const rest = summary.others;
+  const modelCount = summary.top.length + (rest?.count ?? 0);
+  const modelLabel = `${modelCount} ${modelCount === 1 ? "model" : "models"}`;
+  const entries = summary.top.map(m => ({
+    id: `${m.provider}/${m.model}`, name: m.model, provider: m.provider, tokens: m.tokens,
+  }));
+  if (rest && (rest.count || rest.tokens)) {
+    entries.push({
+      id: "others", name: rest.count ? `Others (${rest.count})` : "Others",
+      provider: "", tokens: rest.tokens,
+    });
+  }
+
+  // Keep the same model selected through a refresh, even if its rank changes.
+  const active = entries.find(entry => entry.id === selection) ?? entries[0];
+  let offset = 0;
+  let shade = 0;
+  const slices = entries.map(entry => {
+    const selected = entry === active;
+    const color = selected ? "var(--accent)" : `var(--sage-${++shade})`;
+    const share = totalTokens ? 100 * entry.tokens / totalTokens : 0;
+    const start = offset;
+    offset += share;
+    return { ...entry, selected, color, share, start, pct: fmtSharePct(entry.tokens, totalTokens) };
+  });
+  return <section className="card model-activity-card" aria-labelledby="model-activity-title">
+    <div className="model-activity-head">
+      <h2 id="model-activity-title">Model activity</h2>
+      <a className="text-link" href="#agents">Leaderboard <ChevronRight size={14} /></a>
+    </div>
+    {!active ? (
+      <p className="model-activity-empty dim">No model activity in the last {periodLabel(data.days)}</p>
+    ) : (
+      <div className="model-distribution">
+        <div className="model-ring" title={`${fmtNum(totalTokens)} total tokens`}>
+          <span className="sr-only">{fmtNum(totalTokens)} total tokens across {modelLabel}</span>
+          <svg viewBox="0 0 200 200" fill="none" aria-hidden="true">
+            <circle cx="100" cy="100" r="97" pathLength="120" stroke="var(--strong)"
+              strokeWidth="4" strokeDasharray=".24 1.76" opacity=".65" />
+            <path d="M100 0v6 M200 100h-6 M100 200v-6 M0 100h6" stroke="var(--strong)" />
+            {!totalTokens && <circle cx="100" cy="100" r="83" stroke="var(--border)" strokeWidth="8" />}
+            <g transform="rotate(-90 100 100)">
+              {slices.map(({ id, name, tokens, selected, color, share, start, pct }, index) => {
+                if (!share) return null;
+                // Allow for both round caps. Very short arcs use flat ends to avoid overlapping.
+                const rounded = share > 2;
+                const gap = share === 100 ? 0 : rounded ? 1.95 : Math.min(.4, share * .2);
+                return <g key={index} className="model-arc" data-selected={selected}>
+                  <circle cx="100" cy="100" r="83" pathLength="100" stroke={color}
+                    strokeWidth="8" strokeLinecap={rounded ? "round" : "butt"}
+                    strokeDasharray={`${share - gap} 100`} strokeDashoffset={-start - gap / 2} />
+                  <circle className="model-trace" cx="100" cy="100" r="90" pathLength="100"
+                    stroke="var(--accent)" strokeDasharray={`${share} 100`} strokeDashoffset={-start} />
+                  {/* A wider touch target covers the full share. List buttons provide keyboard access. */}
+                  <circle className="model-hit" cx="100" cy="100" r="83" pathLength="100"
+                    stroke="transparent" strokeWidth="32" strokeDasharray={`${share} 100`}
+                    strokeDashoffset={-start} onClick={() => select(id)}>
+                    <title>{name} · {fmtNum(tokens)} tokens · {pct}</title>
+                  </circle>
+                </g>;
+              })}
+            </g>
+            <text x="100" y="82" className="ring-label">TOTAL TOKENS</text>
+            <text x="100" y="117" className="ring-total">{compact.format(Math.round(displayedTokens))}</text>
+            <text x="100" y="139">{modelLabel}</text>
+          </svg>
+        </div>
+        <div className="model-focus" aria-live="polite" aria-atomic="true">
+          <span className="model-caption">{!totalTokens ? "No tokens" : active === entries[0] ? "Top model" : "Selected"}</span>
+          <strong key={active.id} title={active.provider ? `${active.name} (${active.provider})` : active.name}>{active.name}</strong>
+          <span className="model-focus-tokens">{fmtNum(active.tokens)} tokens</span>
+          <b key={`pct:${active.id}`}>{fmtSharePct(active.tokens, totalTokens)}</b>
+        </div>
+        <div className="model-breakdown">
+          <div className="model-caption" aria-hidden="true"><span>Breakdown</span><span>Share</span></div>
+          <ul className="model-share-list">
+            {slices.map(({ id, name, provider, tokens, selected, color, pct }) => (
+              <li key={id} className="model-share-item">
+                <button type="button" onClick={() => select(id)} aria-pressed={selected}
+                  title={`${name}${provider ? " (" + provider + ")" : ""} · ${fmtNum(tokens)} tokens`}>
+                  <span className="model-key" style={{ backgroundColor: color }} />
+                  <span className="model-share-name">{name}</span>
+                  <span className="model-share-val">{compact.format(tokens)}<span className="sr-only"> tokens</span></span>
+                  <span className="model-share-pct">{pct}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    )}
+  </section>;
+}
+
 function Health({ data, username, hostLabel }: { data: OverviewData; username?: string; hostLabel?: string }) {
   const services = data.units_summary;
-  const active = services.total ? 100 * services.active / services.total : null;
-  const rolledActive = useRollingNumber(active ?? 0, 580, active != null);
   const inactive = services.total - services.active;
   return <div className="health-row">
     <section className="card welcome">
@@ -141,22 +283,8 @@ function Health({ data, username, hostLabel }: { data: OverviewData; username?: 
       </div>
       <a className="text-link" href="#live">Open live feed <ArrowRight size={15} /></a>
     </section>
-    <a href="#gateways" className="card health-card">
-      <h2>Service health</h2>
-      <span className="dim">Active services</span>
-      <div className="service-arc">
-        <Gauge filled={active ?? 0} />
-        <Server size={18} aria-hidden="true" />
-      </div>
-      <div className="health-value">
-        <span aria-hidden="true">0%</span>
-        <div><strong>{active == null ? "–" : Math.round(rolledActive) + "%"}</strong>
-          <span>{services.total ? `${services.active} of ${services.total} active` : "No services"}</span>
-        </div>
-        <span aria-hidden="true">100%</span>
-      </div>
-    </a>
     <HostTelemetry data={data.host_telemetry} />
+    <ModelActivityCard data={data} />
   </div>;
 }
 
@@ -185,7 +313,7 @@ function AgentActivity({ data }: { data: OverviewData }) {
       <h2><a href="#agents">Agent activity <ArrowUpRight size={16} /></a></h2>
       <b>{fmtNum(agent_events)} events</b>
     </div>
-    <AgentHeatmap key={data.days} values={data.heatmap.agents}
+    <AgentHeatmap values={data.heatmap.agents}
       start={data.activity_series[0].bucket_ms} days={data.days} />
     <dl className="agent-figures">
       {figures.map(([label, value, Icon]) => <AgentFigure key={label} label={label} value={value} Icon={Icon} />)}
@@ -242,7 +370,11 @@ function Reports({ data }: { data: OverviewData }) {
       </p>
     </section>
     <section className="card">
-      <div className="card-header"><h2>Services</h2>
+      <div className="card-header">
+        <div className="services-heading">
+          <h2>Services</h2>
+          {units_summary.total > 0 && <span className="dim">{units_summary.active}/{units_summary.total} active</span>}
+        </div>
         <a className="text-link" href="#gateways">View all <ChevronRight size={14} /></a>
       </div>
       {units.length === 0 ? <EmptyState title="No services configured" /> :
@@ -261,22 +393,12 @@ function Reports({ data }: { data: OverviewData }) {
 
 export function OverviewPage({ username, hostLabel }: { username?: string; hostLabel?: string }) {
   const [days, setDays] = useState(1);
-  const { data, loading, error, reload } = useResource<OverviewData>(`/api/overview?days=${days}`, 15000);
+  const { data, loading, error, reload } = useResource<OverviewData>(`/api/overview?days=${days}`, 15000, true);
   const [index, select] = useState(0);
   const [metric, label] = metrics[index];
   return <>
     <div className="dashboard-header">
-      <PageHeader title="Overview" actions={<>
-        <div className="overview-period" role="group" aria-label="Reporting period">
-          {[1, 7, 30].map(period => (
-            <button key={period} type="button" className={`btn${days === period ? " btn-primary" : ""}`}
-              aria-pressed={days === period} onClick={() => setDays(period)}>
-              {period === 1 ? "24h" : period + "d"}
-            </button>
-          ))}
-        </div>
-        <RefreshButton loading={loading} onClick={reload} />
-      </>} />
+      <PageHeader title="Overview" actions={<PeriodControls value={days} onChange={setDays} loading={loading} reload={reload} />} />
     </div>
     <LoadState label="the overview" loading={loading && !data} error={error} retry={reload} />
     {data && <>

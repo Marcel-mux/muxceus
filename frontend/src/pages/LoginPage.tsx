@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { ArrowRight, Eye, EyeOff, Monitor, Server } from "lucide-react";
 import { apiFetch, errorMessage } from "../api";
+import { BusyLabel } from "../components/ui";
 import { Brand } from "../components/Brand";
 import { CrosshairGraphic } from "./CrosshairGraphic";
 import type { AuthState } from "../types";
@@ -77,7 +78,7 @@ export function LoginPage({ authInfo, onSuccess, message, themeToggle }: {
                 onChange={e => setTotp(e.target.value.replace(/\D/g, "").slice(0, 6))} autoComplete="one-time-code" required />
             </div>}
             <button className="btn btn-primary login-submit" type="submit" disabled={busy}>
-              {busy ? "Signing in…" : <>Sign in <ArrowRight size={17} aria-hidden="true" /></>}
+              <BusyLabel pending={busy ? "Signing in…" : undefined}>Sign in <ArrowRight size={17} aria-hidden="true" /></BusyLabel>
             </button>
             <span role="status" className="sr-only">{busy ? "Verifying your account" : ""}</span>
             <div className="login-source muted">

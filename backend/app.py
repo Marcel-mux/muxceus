@@ -36,9 +36,14 @@ from backend.auth import (
     verify_password,
     verify_totp_step,
 )
-from backend.collectors.antigravity import collect_antigravity
+from backend.collectors.antigravity import (
+    classify_antigravity_gateway,
+    collect_antigravity,
+    discord_conversation_ids,
+    remote_conversation_kinds,
+)
 from backend.collectors.base import resolve_device_by_ip
-from backend.collectors.codex import collect_codex
+from backend.collectors.codex import classify_codex_origin, collect_codex, discord_thread_ids
 from backend.collectors.fs_watcher import RootFileWatcher
 from backend.collectors.gateways import collect_gateways
 from backend.collectors.hermes import collect_hermes
@@ -48,7 +53,7 @@ from backend.collectors.t3code import collect_t3code
 from backend.collectors.usage_cache import (
     load_t3_codex_scan,
     load_t3_usage_summary,
-    summarize_codex_by_gateway,
+    load_t3_antigravity,
     summarize_t3_usage,
 )
 from backend.config import (
@@ -73,6 +78,7 @@ from backend.controls import (
 from backend.db import Database, now_iso, now_ms
 from backend.discord_notifier import DiscordNotifier
 from backend.event_bus import EventBus
+from backend.projects import list_projects_inventory
 from backend.redaction import redact_text
 from backend.snapshots import get_rollback_preview, get_snapshot_stats
 from backend.telemetry import read_host_telemetry, sample_cpu
@@ -221,7 +227,8 @@ async def security_and_ip_middleware(request: Request, call_next):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
+        "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'"
     )
     return response
 
@@ -504,7 +511,10 @@ def _usage_overlaps(conn: sqlite3.Connection, window: tuple[int, int]):
         legacy = None
         rows = conn.execute(
             f"""
-            SELECT {_USAGE_COLUMNS}, dedup_key, COALESCE(agent, source) AS agent,
+            SELECT {_USAGE_COLUMNS},
+                   CASE WHEN source = 'codex' AND json_valid(details_json)
+                        THEN json_extract(details_json, '$.originator') END AS originator,
+                   dedup_key, COALESCE(agent, source) AS agent,
                    COALESCE(provider, 'unknown') AS provider, model, COALESCE(gateway, source) AS gateway
             FROM events
             WHERE source = ? AND action = ? AND category = 'agent' AND ts_ms >= ? AND ts_ms < ?
@@ -545,6 +555,23 @@ def _usage_overlaps(conn: sqlite3.Connection, window: tuple[int, int]):
                     yield row, metric, prior[metric]
 
 
+def _t3_usage(
+    days: int,
+    end_ms: int,
+    ag_ids: set[str],
+    ag_remote_kinds: dict[str, str] | None = None,
+    codex_discord_ids: set[str] | None = None,
+):
+    summary = load_t3_usage_summary()
+    scan = load_t3_codex_scan()
+    antigravity = load_t3_antigravity(discord_ids=ag_ids, remote_kinds=ag_remote_kinds)
+    if summary or scan or antigravity:
+        cx_ids = discord_thread_ids(db) if codex_discord_ids is None else codex_discord_ids
+        return summarize_t3_usage(summary or {}, days=days, now_ms_val=end_ms,
+                                  scan=scan, antigravity=antigravity, discord_ids=cx_ids)
+    return None
+
+
 @app.get("/api/overview")
 def api_overview(
     sess: dict[str, Any] = Depends(require_auth),
@@ -558,8 +585,9 @@ def api_overview(
     bucket_count = window_ms // bucket_ms
     retention_days = load_settings().retention_days
     window = (start_ms, end_ms)
-    summary = load_t3_usage_summary()
-    t3 = summarize_t3_usage(summary, days=days, now_ms_val=end_ms) if summary else None
+    ag_ids = discord_conversation_ids(db)
+    ag_remote_kinds = remote_conversation_kinds()
+    t3 = _t3_usage(days, end_ms, ag_ids, ag_remote_kinds)
     covered = sorted(t3["by_agent"].keys()) if t3 else []
     covered_set = set(covered)
     exclude_sql = f" AND COALESCE(agent, '') NOT IN ({','.join('?' for _ in covered)})" if covered else ""
@@ -592,7 +620,7 @@ def api_overview(
                        SUM(COALESCE(input_tokens, 0) + COALESCE(cached_input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
                        COALESCE(SUM(cost_usd), 0.0) AS cost_usd
                 FROM events WHERE ts_ms >= ? AND ts_ms < ? AND model IS NOT NULL AND model != ''{exclude_sql}
-                GROUP BY model, COALESCE(provider, 'unknown') ORDER BY calls DESC LIMIT 12
+                GROUP BY model, COALESCE(provider, 'unknown') ORDER BY calls DESC
                 """,
                 (*window, *covered),
             )
@@ -638,6 +666,19 @@ def api_overview(
                 existing["output_tokens"] += m["output_tokens"]
                 existing["tokens"] += tot_tok
                 existing["cost_usd"] += m["cost_usd"]
+        by_tokens = sorted(top_models, key=lambda r: (r["tokens"], r["calls"]), reverse=True)
+        top_three = by_tokens[:3]
+        other_models = by_tokens[3:]
+        model_share_summary = {
+            "top": top_three,
+            "others": {
+                "count": len(other_models),
+                "calls": sum(r["calls"] for r in other_models),
+                "tokens": sum(r["tokens"] for r in other_models),
+            } if other_models else None,
+            "total_tokens": sum(r["tokens"] for r in by_tokens),
+            "total_calls": sum(r["calls"] for r in by_tokens),
+        }
         top_models.sort(key=lambda r: r["calls"], reverse=True)
         top_models = top_models[:6]
         top_projects = [
@@ -709,6 +750,7 @@ def api_overview(
         "units_summary": {"active": online_units, "total": len(units), "units": units},
         "devices_summary": {"online": online_devices, "total": len(devices), "devices": devices},
         "host_telemetry": read_host_telemetry(),
+        "model_share_summary": model_share_summary,
         "top_models": top_models,
         "top_projects": top_projects,
         "recent_events": recent_events,
@@ -790,17 +832,41 @@ async def api_stream(request: Request, sess: dict[str, Any] = Depends(require_au
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+# --- Projects ---
+
+@app.get("/api/projects")
+def api_projects(
+    days: Annotated[int, Query(ge=0, le=365)] = 0,
+    sess: dict[str, Any] = Depends(require_auth),
+):
+    return list_projects_inventory(db, days=days)
+
+
 # --- Agents & Models ---
 
 @app.get("/api/agents-models")
 def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = Depends(require_auth)):
     end_ms = now_ms()
     window = (end_ms - days * 86_400_000, end_ms)
-    summary = load_t3_usage_summary()
-    t3 = summarize_t3_usage(summary, days=days, now_ms_val=end_ms) if summary else None
+    ag_ids = discord_conversation_ids(db)
+    ag_remote_kinds = remote_conversation_kinds()
+    cx_discord_ids = discord_thread_ids(db)
+    t3 = _t3_usage(days, end_ms, ag_ids, ag_remote_kinds, cx_discord_ids)
     covered = sorted(t3["by_agent"].keys()) if t3 else []
     covered_set = set(covered)
     exclude_sql = f" AND COALESCE(agent, '') NOT IN ({','.join('?' for _ in covered)})" if covered else ""
+
+    def _relabel_codex_gateway(gw: str, ag_name: str, tid: str | None, orig: str | None) -> str:
+        if ag_name != "codex" or gw not in ("codex", "codex-cli", "codex-gateway", "codex-mobile", "codex-t3"):
+            return gw
+        linked = bool(tid and tid in cx_discord_ids)
+        if orig:
+            _, inferred = classify_codex_origin(None, orig, discord_linked=linked)
+            if inferred != "codex":
+                return inferred
+        if gw in ("codex", "codex-cli") and linked:
+            return "codex-gateway"
+        return gw
 
     with _report_data() as conn:
         by_agent = [
@@ -838,18 +904,32 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
         for row in conn.execute(
             """
             SELECT COALESCE(NULLIF(gateway, ''), source) AS gateway, COALESCE(agent, '') AS agent,
+                   CASE WHEN source = 'antigravity' AND json_valid(details_json)
+                        THEN json_extract(details_json, '$.conversation_id') END AS ag_cid,
+                   CASE WHEN source = 'codex' AND json_valid(details_json)
+                        THEN json_extract(details_json, '$.thread_id') END AS cx_tid,
+                   CASE WHEN source = 'codex' AND json_valid(details_json)
+                        THEN json_extract(details_json, '$.originator') END AS cx_orig,
                    COUNT(*) AS runs, SUM(CASE WHEN severity IN ('warning', 'critical') THEN 1 ELSE 0 END) AS errors,
                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
                    COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd
             FROM events WHERE ts_ms >= ? AND ts_ms < ? AND category IN ('agent', 'model')
-            GROUP BY COALESCE(NULLIF(gateway, ''), source), COALESCE(agent, '')
+            GROUP BY COALESCE(NULLIF(gateway, ''), source), COALESCE(agent, ''), ag_cid, cx_tid, cx_orig
             """,
             window,
         ):
             gw = str(row["gateway"])
             ag_name = str(row["agent"])
+            if ag_name == "antigravity" and gw in ("antigravity", "antigravity-cli", "agy-gateway", "antigravity-remote", "antigravity-mobile"):
+                if t3 and "antigravity" in covered_set and "antigravity" not in t3["rolling_agents"]:
+                    # Daily summaries cannot distinguish local conversations.
+                    gw = "antigravity"
+                elif row["ag_cid"] and gw != "agy-gateway":
+                    gw = classify_antigravity_gateway(row["ag_cid"], ag_ids, ag_remote_kinds.get(row["ag_cid"]))
+            if ag_name == "codex":
+                gw = _relabel_codex_gateway(gw, ag_name, row["cx_tid"], row["cx_orig"])
             if gw == "t3code":
                 gw = "antigravity-t3" if ag_name == "antigravity" else ("codex-t3" if ag_name == "codex" else "t3code")
             slot = by_gateway_map.setdefault(gw, {
@@ -877,7 +957,8 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
             model = models.get((row["provider"], row["model"], row["gateway"]))
             if model is not None:
                 model[metric] -= overlap
-            gw_slot = by_gateway_map.get(row["gateway"])
+            gw_key = _relabel_codex_gateway(row["gateway"], row["agent"], row["series"], row["originator"])
+            gw_slot = by_gateway_map.get(gw_key)
             if gw_slot is not None:
                 gw_slot[metric] -= overlap
         recent_runs = [
@@ -892,15 +973,7 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
 
     t3_gateways = dict(t3["by_gateway"]) if t3 else {}
     t3_models = list(t3["by_model"]) if t3 else []
-    codex_split = False
-    if t3 and summary and "codex" in covered_set:
-        codex_scan = load_t3_codex_scan()
-        if codex_scan:
-            codex_gw, codex_models = summarize_codex_by_gateway(summary, codex_scan, days=days, now_ms_val=end_ms)
-            if codex_gw:
-                codex_split = True
-                t3_gateways.update(codex_gw)
-                t3_models = [m for m in t3_models if m.get("gateway") != "codex"] + codex_models
+    codex_split = bool(t3 and "codex" in t3["rolling_agents"])
 
     for gw_name, stats in t3_gateways.items():
         slot = by_gateway_map.setdefault(gw_name, {"gateway": gw_name, "runs": 0, "errors": 0})
@@ -920,7 +993,7 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
                 slot["cached_input_tokens"] = 0
                 slot["output_tokens"] = 0
                 slot["cost_usd"] = 0.0
-            elif "antigravity" in covered_set and gw_name in ("antigravity", "antigravity-t3") and gw_name not in t3_gateways:
+            elif "antigravity" in covered_set and gw_name in ("antigravity", "antigravity-t3", "antigravity-cli", "agy-gateway", "antigravity-desktop", "antigravity-remote", "antigravity-mobile") and gw_name not in t3_gateways:
                 slot["input_tokens"] = 0
                 slot["cached_input_tokens"] = 0
                 slot["output_tokens"] = 0
@@ -945,7 +1018,6 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
         by_agent.sort(key=lambda r: (r["runs"], r["input_tokens"] + r["cached_input_tokens"] + r["output_tokens"]), reverse=True)
         by_model.extend(t3_models)
         by_model.sort(key=lambda r: r["calls"], reverse=True)
-        by_model = by_model[:40]
 
     payload: dict[str, Any] = {
         "days": days,
@@ -961,6 +1033,7 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
             "t3_summary_until": t3["until_day"],
             "t3_summary_tz": t3["time_zone"],
             "t3_covered_agents": covered,
+            "t3_rolling_agents": t3["rolling_agents"],
             "codex_gateway_split": codex_split,
         }
     return payload
@@ -1202,8 +1275,21 @@ def serve_spa(full_path: str):
     if full_path.startswith("api/"):
         raise HTTPException(status_code=404, detail="API endpoint not found")
     if FRONTEND_DIST.is_dir():
+        dist_root = FRONTEND_DIST.resolve()
         candidate = (FRONTEND_DIST / full_path).resolve()
-        if full_path and str(candidate).startswith(str(FRONTEND_DIST.resolve()) + os.sep) and candidate.is_file():
+        if full_path and str(candidate).startswith(str(dist_root) + os.sep) and candidate.is_file():
+            if candidate.parent == dist_root and candidate.name == "sw.js":
+                return FileResponse(
+                    str(candidate),
+                    media_type="text/javascript",
+                    headers={"Cache-Control": "no-cache, max-age=0", "Service-Worker-Allowed": "/"},
+                )
+            if candidate.parent == dist_root and candidate.name == "manifest.webmanifest":
+                return FileResponse(
+                    str(candidate),
+                    media_type="application/manifest+json",
+                    headers={"Cache-Control": "no-cache"},
+                )
             return FileResponse(str(candidate))
         index = FRONTEND_DIST / "index.html"
         if index.is_file():

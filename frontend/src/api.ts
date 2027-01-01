@@ -32,7 +32,7 @@ interface Resource<T> {
   error: string;
 }
 
-export function useResource<T>(url: string, intervalMs?: number) {
+export function useResource<T>(url: string, intervalMs?: number, keepPreviousData = false) {
   const [state, setState] = useState<Resource<T>>({ url, data: null, loading: true, error: "" });
   const [version, setVersion] = useState(0);
   const reload = useCallback(() => setVersion(n => n + 1), []);
@@ -40,7 +40,12 @@ export function useResource<T>(url: string, intervalMs?: number) {
     const controller = new AbortController();
     let timer: number;
     async function load() {
-      setState(prev => ({ url, data: prev.url === url ? prev.data : null, loading: true, error: "" }));
+      setState(prev => ({
+        url,
+        data: prev.url === url || keepPreviousData ? prev.data : null,
+        loading: true,
+        error: "",
+      }));
       try {
         const data = await apiFetch<T>(url, { signal: controller.signal });
         if (!controller.signal.aborted) setState({ url, data, loading: false, error: "" });
@@ -55,8 +60,9 @@ export function useResource<T>(url: string, intervalMs?: number) {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [url, version, intervalMs]);
-  return state.url === url ? { ...state, reload } : { data: null, error: "", loading: true, reload };
+  }, [url, version, intervalMs, keepPreviousData]);
+  if (state.url === url) return { ...state, reload };
+  return { data: keepPreviousData ? state.data : null, error: "", loading: true, reload };
 }
 
 export function useEventStream(enabled: boolean, onEvent: (ev: TrackEvent) => void) {

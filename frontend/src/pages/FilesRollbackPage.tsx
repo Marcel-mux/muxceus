@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Lock, Search } from "lucide-react";
 import { apiFetch, errorMessage, useResource } from "../api";
 import {
-  ConfidenceBadge, DiffViewer, EmptyState, LoadState, Modal, PageHeader, RefreshButton,
+  BusyLabel, ConfidenceBadge, DiffViewer, EmptyState, LoadState, Modal, PageHeader, RefreshButton,
   fmtBytes, fmtNum, fmtTime,
 } from "../components/ui";
 import type { FileChangeRecord, SnapshotStats } from "../types";
@@ -64,7 +64,7 @@ function RollbackDialog({ file, close, reload }: {
     <Modal title={title} onClose={close} busy={busy} footer={<>
       <button className="btn" onClick={close} disabled={busy}>{allowed ? "Cancel" : "Done"}</button>
       {allowed && <button className="btn btn-danger" onClick={confirm} disabled={busy}>
-        {busy ? "Working…" : label}
+        <BusyLabel pending={busy ? "Working…" : undefined}>{label}</BusyLabel>
       </button>}
     </>}>
       <p className="mono">{file.file_path}</p>
@@ -92,9 +92,9 @@ function RollbackDialog({ file, close, reload }: {
   );
 }
 
-export function FilesRollbackPage() {
+export function FilesRollbackPage({ initialProject = "" }: { initialProject?: string }) {
   const [path, setPath] = useState("");
-  const [filters, setFilters] = useState(emptyFilters);
+  const [filters, setFilters] = useState({ ...emptyFilters, project: initialProject });
   const [selected, setSelected] = useState<{ file: FileChangeRecord; mode: "details" | "rollback" } | null>(null);
   const params = new URLSearchParams({ limit: String(limit) });
   for (const [name, value] of Object.entries(filters)) {

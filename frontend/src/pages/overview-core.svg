@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="-730 -210 1000 420" fill="none">
+  <defs>
+    <radialGradient id="aura">
+      <stop stop-color="#88ff58" stop-opacity=".44"/>
+      <stop offset=".54" stop-color="#2dba78" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#116548" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glass" x2=".3" y2="1">
+      <stop stop-color="#4b925e"/>
+      <stop offset=".45" stop-color="#123f32"/>
+      <stop offset="1" stop-color="#061f1e"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#8be793"/>
+      <stop offset=".05" stop-color="#255543"/>
+      <stop offset=".44" stop-color="#142f2b"/>
+      <stop offset=".49" stop-color="#438365"/>
+      <stop offset=".5" stop-color="#a0ffc0"/>
+      <stop offset=".52" stop-color="#246346"/>
+      <stop offset=".7" stop-color="#0c3029"/>
+      <stop offset=".97" stop-color="#346e4d"/>
+      <stop offset="1" stop-color="#7dd388"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".85" y2=".6">
+      <stop stop-color="#e5ffc7"/>
+      <stop offset=".48" stop-color="#58a970"/>
+      <stop offset="1" stop-color="#b4ff55"/>
+    </linearGradient>
+    <pattern id="grid" width="48" height="28" patternUnits="userSpaceOnUse">
+      <path d="M0 14 24 0 48 14 24 28Z" stroke="#61bb95" stroke-width=".65" opacity=".24"/>
+      <circle cx="24" r="1.3" fill="#65d68c" opacity=".55"/>
+    </pattern>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <g id="traces" stroke="#5dc88d" stroke-width="1.1" stroke-linejoin="round">
+      <path d="M49 31 217 129M60 24 131 65H168L220 95M72 17 167 72M86 10 146 45H164L200 66M38 38 93 70V90L179 140M22 45 75 76V104L262 213M9 51 55 78V129L213 221" opacity=".45"/>
+      <path d="M49 31 123 74M86 10 146 45H164M22 45 75 76V104L112 126" stroke="#aaff64"/>
+      <g fill="#b4ff55" stroke="none">
+        <circle cx="123" cy="74" r="2.6"/>
+        <circle cx="164" cy="45" r="2.6"/>
+        <circle cx="112" cy="126" r="2.6"/>
+      </g>
+      <circle cx="123" cy="74" r="6" opacity=".6"/>
+    </g>
+    <path id="face" d="M-10-57Q0-63 10-57L96-7Q108 0 96 7L10 57Q0 63-10 57L-96 7Q-108 0-96-7Z"/>
+    <g id="layer">
+      <path d="M-102 0V13Q-102 17-96 20L-10 70Q0 76 10 70L96 20Q102 17 102 13V0Z" fill="url(#edge)" stroke="#69b07c" stroke-width=".8"/>
+      <use xlink:href="#face" fill="url(#glass)" stroke="url(#rim)" stroke-width="1.6"/>
+      <use xlink:href="#face" transform="scale(.92)" stroke="#adffbd" stroke-opacity=".34"/>
+    </g>
+    <g id="mark" fill-rule="evenodd" transform="scale(.43 .29) translate(-128 -128)">
+      <path d="M76 24 118 66 94 90 76 72 52 96V160L76 184 94 166 118 190 76 232 16 176V80Z"/>
+      <path d="M180 24 138 66 162 90 180 72 204 96V160L180 184 162 166 138 190 180 232 240 176V80Z"/>
+      <path d="M128 84 172 128 128 172 84 128ZM128 110 110 128 128 146 146 128Z"/>
+    </g>
+  </defs>
+  <ellipse rx="240" ry="205" fill="url(#aura)"/>
+  <g transform="translate(0 32)">
+    <path fill="url(#grid)" d="M-730-242H270V178H-730Z"/>
+    <use xlink:href="#traces"/>
+    <use xlink:href="#traces" transform="scale(-1 1)"/>
+    <use xlink:href="#traces" transform="scale(1 -1)"/>
+    <use xlink:href="#traces" transform="scale(-1)"/>
+    <use xlink:href="#face" transform="translate(0 9) scale(1.13)" fill="#65fc79" filter="url(#glow)" opacity=".38"/>
+    <use xlink:href="#layer"/>
+    <use xlink:href="#face" transform="translate(0 -6)" fill="#a5ff56" filter="url(#glow)"/>
+    <use xlink:href="#face" transform="translate(0 -5)" fill="#c3ff85"/>
+    <use xlink:href="#layer" y="-21"/>
+    <use xlink:href="#face" transform="translate(0 -33)" fill="#92ff37" filter="url(#glow)"/>
+    <use xlink:href="#face" transform="translate(0 -32) scale(.96)" fill="#baff6b"/>
+    <use xlink:href="#layer" y="-52"/>
+    <g transform="translate(0 -52)">
+      <use xlink:href="#face" transform="scale(.79)" fill="#0b291e" stroke="#8ad874"/>
+      <use xlink:href="#mark" fill="#99ff37" filter="url(#glow)" opacity=".55"/>
+      <use xlink:href="#mark" fill="#b4ff55"/>
+    </g>
+  </g>
+</svg>

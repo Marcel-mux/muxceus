@@ -185,11 +185,13 @@ def is_ignored_path(path: str | Path, extra_substrings: Iterable[str] = ()) -> b
         return True
     if "/.t3/userdata/statev2.sqlite" in p:
         return True
-    if re.search(r"/\.t3/userdata/usage-.*cache-v\d+\.json$", p):
+    if re.search(r"/\.t3/userdata/usage-.*cache-v\d+\.json(?:\.changes)?$", p):
         return True
     if re.search(r"/\.t3/userdata/secrets/dpop-proof-", p):
         return True
     if re.search(r"/\.hermes/installs/[^/]+/leases/", p):
+        return True
+    if re.search(r"/\.hermes/\.space-probe-", p):
         return True
     return False
 

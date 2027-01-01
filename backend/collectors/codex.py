@@ -5,6 +5,7 @@ import logging
 from typing import Any
 
 from backend.collectors.base import open_ro_sqlite, parse_ts_to_iso_ms
+from backend.collectors.discord_bindings import discord_bindings
 from backend.config import EXTERNAL_SOURCES
 from backend.db import Database
 from backend.event_bus import EventBus
@@ -13,7 +14,14 @@ from backend.redaction import infer_project_from_path, redact_text
 log = logging.getLogger("muxceus.collectors.codex")
 
 
-def classify_codex_origin(source: str | None, originator: str | None) -> tuple[str, str]:
+def discord_thread_ids(db: Database | None = None, *, remember: bool = False) -> set[str]:
+    return discord_bindings(db, path=EXTERNAL_SOURCES.get("codex_state_json"),
+                            key="collector:codex:discord_threads", field="thread_id", remember=remember)
+
+
+def classify_codex_origin(
+    source: str | None, originator: str | None, *, discord_linked: bool = False,
+) -> tuple[str, str]:
     """Return (actor, gateway) from Codex thread source/originator."""
     src = str(source or "").strip()
     orig = str(originator or "").strip()
@@ -35,7 +43,9 @@ def classify_codex_origin(source: str | None, originator: str | None) -> tuple[s
         return "codex:discord", "codex-gateway"
     if is_t3:
         return "codex:t3code", "codex-t3"
-    if orig_low == "codex_exec" or src_low == "exec":
+    if orig_low in ("codex_exec", "codex_cli_rs", "codex_cli") or src_low in ("exec", "cli"):
+        if discord_linked:
+            return "codex:discord", "codex-gateway"
         return "codex:cli", "codex-cli"
     label = orig or src or "cli"
     return f"codex:{label}", "codex"
@@ -47,6 +57,7 @@ def collect_codex(db: Database, bus: EventBus) -> int:
         return 0
     emitted = 0
     try:
+        discord_ids = discord_thread_ids(db, remember=True)
         state_key = "collector:codex"
         st = db.get_state(state_key, {})
         initialized = bool(st.get("initialized"))
@@ -72,7 +83,7 @@ def collect_codex(db: Database, bus: EventBus) -> int:
             cwd = str(r["cwd"] or "")
             proj = infer_project_from_path(cwd) if cwd else "codex"
             title = redact_text(str(r["title"] or tid[:12]), 100)
-            actor, gateway = classify_codex_origin(r["source"], r["originator"])
+            actor, gateway = classify_codex_origin(r["source"], r["originator"], discord_linked=tid in discord_ids)
             ev = {
                 "ts": ts,
                 "ts_ms": ts_ms,

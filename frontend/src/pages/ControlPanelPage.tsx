@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useResource } from "../api";
 import { ControlAction, ServiceTable, type Action } from "../components/ControlAction";
+import { useTabIndicator } from "../components/TabIndicator";
 import { EmptyState, LoadState, PageHeader, RefreshButton, fmtBytes, fmtTime } from "../components/ui";
 import type { AuditRecord, Fail2banStatus, ProcessRecord, UnitStatus } from "../types";
 import "./operations.css";
@@ -10,6 +11,7 @@ type RequestAction = (action: Action) => void;
 
 export function ControlPanelPage() {
   const [section, setSection] = useState<(typeof sections)[number]>("Services");
+  const { containerRef: sectionRef, indicatorRef: sectionIndicatorRef } = useTabIndicator<HTMLDivElement>(section, 'button[aria-pressed="true"]');
   const [pending, setPending] = useState<Action | null>(null);
   const [banInput, setBanInput] = useState("");
   const services = useResource<{ units: UnitStatus[] }>("/api/controls/units");
@@ -36,10 +38,12 @@ export function ControlPanelPage() {
         subtitle="Each action requires confirmation and is recorded in the audit log."
         actions={<RefreshButton loading={Object.values(resources).some((r) => r.loading)} onClick={refresh} />}
       />
-      <div className="control-sections" role="group" aria-label="Control panel sections">
+      <div className="segmented-tabs control-sections" role="group" aria-label="Control panel sections" ref={sectionRef}>
+        <span className="tab-indicator control-indicator" aria-hidden="true" ref={sectionIndicatorRef} />
         {sections.map((name) => (
           <button
             key={name}
+            type="button"
             className="btn"
             aria-pressed={section === name}
             onClick={() => setSection(name)}

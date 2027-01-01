@@ -121,7 +121,8 @@ test("cards stagger, blur, and roll numbers while honoring reduced motion", asyn
   });
   const eventsMetric = page.locator(".metrics button strong").first();
   await expect(eventsMetric).toHaveText("1,727");
-  await expect(page.locator(".health-value strong")).toHaveText("90%");
+  await expect(page.getByRole("region", { name: "Host telemetry" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Model activity" })).toBeVisible();
   await expect(page.locator(".app-shell > .sidebar")).toHaveCSS("backdrop-filter", /blur\(/);
   const motion = await page.evaluate(() => ({
     cardMotion: window.__cardMotion,
@@ -242,7 +243,9 @@ test("high event counts and long service names fit a narrow phone", async ({ pag
 
 test("overview inspects agent cells, compares event hours and opens timeline details", async ({ page }) => {
   await mountConsole(page);
-  await expect(page.locator(".health-value strong")).toHaveText("90%");
+  const healthRow = page.locator(".health-row > *");
+  await expect(healthRow.nth(1)).toHaveAttribute("aria-labelledby", "host-telemetry-title");
+  await expect(healthRow.nth(2)).toHaveAttribute("aria-labelledby", "model-activity-title");
   const telemetry = page.getByRole("region", {name: "Host telemetry"});
   await expect(telemetry.locator(".telemetry-value")).toHaveText(["12.5%", "37.5%", "50%"]);
   await expect(telemetry.locator(".telemetry-capacity")).toHaveText(["6.0 GB / 16.0 GB", "128.0 GB / 256.0 GB"]);
@@ -288,13 +291,12 @@ test("missing baselines and empty inventories never produce fictitious percentag
       return { json: result.overview };
     },
   });
-  await expect(page.locator(".health-value strong")).toHaveText("–");
+  await expect(page.getByRole("region", { name: "Model activity" })).toContainText("No model activity");
   const telemetry = page.getByRole("region", {name: "Host telemetry"});
   await expect(telemetry.locator(".telemetry-value")).toHaveText(["Unavailable", "Unavailable", "Unavailable"]);
   await expect(telemetry.locator(".telemetry-bar span")).toHaveCount(0);
   await expect(page.locator(".metrics")).not.toContainText("%");
   await expect(page.locator(".metrics")).not.toContainText(/Infinity|NaN/);
-  await expect(page.locator(".gauge-progress")).toHaveCount(0);
   await expect(page.getByRole("slider", { name: "Agent activity heatmap" })).toBeVisible();
   await expect(page.locator(".heat-detail")).toContainText("Peak · 4 events");
   await expect(page.locator('.heat-grid [data-level="5"]')).toHaveCount(1);
@@ -425,7 +427,7 @@ test("empty datasets stay distinct from errors, including period changes", async
   await nav(page, "Agents & models").click();
   for (const [name, period] of [["24h", "24 hours"], ["30d", "30 days"], ["7d", "7 days"]]) {
     await button(page, name).click();
-    await expect(page.getByText("Last " + period)).toBeVisible();
+    await expect(page.getByText("Last " + period, { exact: true })).toBeVisible();
     await expect(page.getByText("No activity in this period")).toHaveCount(2);
   }
   await nav(page, "Files & rollback").click();
@@ -434,4 +436,238 @@ test("empty datasets stay distinct from errors, including period changes", async
   await expect(page.getByText("No devices recorded")).toBeVisible();
   await nav(page, "Control panel").click();
   await expect(page.getByText("No services configured")).toBeVisible();
+  await nav(page, "Projects").click();
+  await expect(page.getByText("No projects discovered")).toBeVisible();
+});
+
+test("projects page lists active and idle projects across folders and deep-links filters", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const requests = await mountConsole(page);
+  await nav(page, "Projects").click();
+  await expect(page.locator("h1")).toHaveText("Projects");
+  const kpiDelays = await page.locator(".projects-kpis > .card").evaluateAll(els => els.map(el => getComputedStyle(el).animationDelay));
+  expect(kpiDelays).toEqual(["0s", "0.04s", "0.08s", "0.12s"]);
+  const spacing = await page.evaluate(() => ({
+    kpiGap: parseFloat(getComputedStyle(document.querySelector(".projects-kpis")).columnGap),
+    gridGap: parseFloat(getComputedStyle(document.querySelector(".projects-grid")).columnGap),
+    filterPad: parseFloat(getComputedStyle(document.querySelector(".project-filters")).paddingTop),
+  }));
+  expect(spacing.kpiGap).toBeGreaterThanOrEqual(12);
+  expect(spacing.gridGap).toBeGreaterThanOrEqual(12);
+  expect(spacing.filterPad).toBeGreaterThanOrEqual(16);
+  const cards = page.locator(".project-card");
+  await expect(cards).toHaveCount(3);
+  const cardDelays = await cards.evaluateAll(els => els.map(el => getComputedStyle(el).animationDelay));
+  expect(cardDelays).toEqual(["0.16s", "0.195s", "0.23s"]);
+  await expect(page.getByRole("heading", { name: "demo-web" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "docs-site" })).toBeVisible();
+
+  await page.getByRole("group", { name: "Project location" }).getByRole("button", { name: "T3 Code" }).click();
+  await expect(cards).toHaveCount(3);
+  await page.getByLabel("Status").selectOption("dirty");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toContainText("demo-api");
+
+  await cards.first().getByRole("link", { name: "View events for demo-api" }).click();
+  await expect(page.locator("h1")).toHaveText("Live feed");
+  await expect(page.getByText("Project: demo-api")).toBeVisible();
+  await expect.poll(() => requests.filter(r => r.key === "events").at(-1)?.url.searchParams.get("project")).toBe("demo-api");
+});
+
+test("overview Model activity ring selects the top 3 models and Others by token share", async ({ page }) => {
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "overview") return;
+      return {
+        json: {
+          ...result.overview,
+          model_share_summary: {
+            top: [
+              { model: "gemini-4-helium", provider: "google", calls: 400, tokens: 96000000 },
+              { model: "gpt-6.3-astra", provider: "openai", calls: 600, tokens: 70000000 },
+              { model: "gpt-6.2-sol", provider: "openai", calls: 60, tokens: 12000000 },
+            ],
+            others: { count: 4, calls: 55, tokens: 22000000 },
+            total_tokens: 200000000,
+            total_calls: 1115,
+          },
+        },
+      };
+    },
+  });
+  const card = page.getByRole("region", { name: "Model activity" });
+  const arcs = card.locator(".model-arc");
+  await expect(arcs).toHaveCount(4);
+  await expect(card.locator(".ring-total")).toHaveText("200M");
+  await expect(card.locator(".model-ring")).toContainText("7 models");
+  const focus = card.locator(".model-focus");
+  await expect(focus).toContainText("gemini-4-helium");
+  await expect(focus).toContainText("96,000,000 tokens");
+  const items = card.locator(".model-share-item");
+  await expect(items).toHaveCount(4);
+  await expect(items.nth(0)).toContainText("gemini-4-helium");
+  await expect(items.nth(0)).toContainText("48%");
+  await expect(items.nth(3)).toContainText("Others (4)");
+  await expect(items.nth(3)).toContainText("11%");
+
+  // Hit the midpoint of each arc on screen. Model 2 has more events, but fewer tokens.
+  const ring = card.locator(".model-ring svg");
+  await ring.scrollIntoViewIfNeeded();
+  const bounds = await ring.boundingBox();
+  for (const [index, fraction, tokens, pct] of [
+    [1, .655, "70,000,000", "35%"], [2, .86, "12,000,000", "6%"],
+    [3, .945, "22,000,000", "11%"], [0, .24, "96,000,000", "48%"],
+  ]) {
+    const angle = 2 * Math.PI * fraction;
+    await page.mouse.click(bounds.x + bounds.width * (.5 + .415 * Math.sin(angle)),
+                           bounds.y + bounds.height * (.5 - .415 * Math.cos(angle)));
+    await expect(arcs.nth(index)).toHaveAttribute("data-selected", "true");
+    await expect(items.nth(index).getByRole("button")).toHaveAttribute("aria-pressed", "true");
+    await expect(focus.locator("strong")).toHaveText(await items.nth(index).locator(".model-share-name").innerText());
+    await expect(focus).toContainText(tokens + " tokens");
+    await expect(focus.locator("b")).toHaveText(pct);
+  }
+  await items.last().getByRole("button").press("Enter");
+  await expect(focus).toContainText("Others (4)");
+  await expect(arcs.last()).toHaveAttribute("data-selected", "true");
+  await expect(card.locator(".ring-total")).toHaveText("200M");
+  await card.getByRole("link", { name: "Leaderboard" }).click();
+  await expect(page.locator("h1")).toHaveText("Agents & models");
+});
+
+test.describe("mobile model activity", () => {
+  test.use({ hasTouch: true, viewport: { width: 320, height: 780 } });
+  test("a tap selects an arc and tiny shares remain selectable in the list", async ({ page }) => {
+    await mountConsole(page, {
+      override: ({ key, result }) => {
+        if (key !== "overview") return;
+        return { json: { ...result.overview, model_share_summary: {
+          top: [
+            { model: "alpha", provider: "local", tokens: 700, calls: 3 },
+            { model: "beta", provider: "local", tokens: 299, calls: 10 },
+            { model: "tiny", provider: "local", tokens: 1, calls: 1 },
+          ],
+          total_tokens: 1000, total_calls: 14, others: null,
+        } } };
+      },
+    });
+    const ring = page.locator(".model-ring svg");
+    await ring.scrollIntoViewIfNeeded();
+    const bounds = await ring.boundingBox();
+    await page.touchscreen.tap(bounds.x + bounds.width * .085, bounds.y + bounds.height / 2);
+    await expect(page.locator(".model-focus strong")).toHaveText("beta");
+    await page.getByRole("button", { name: /tiny/ }).tap();
+    await expect(page.locator(".model-focus strong")).toHaveText("tiny");
+    await expect(page.locator(".model-focus b")).toHaveText("<1%");
+    await expect(page.locator(".model-arc").last()).toHaveAttribute("data-selected", "true");
+  });
+});
+
+test("agents & models leaderboard switches dimensions and ranks by share of tokens, events, or cost", async ({ page }) => {
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "agents-models") return;
+      return {
+        json: {
+          ...result["agents-models"],
+          by_agent: [
+            { agent: "antigravity", runs: 50, errors: 0, input_tokens: 1000, cached_input_tokens: 9000, output_tokens: 500, cost_usd: 1.5 },
+            { agent: "codex", runs: 120, errors: 1, input_tokens: 500, cached_input_tokens: 2000, output_tokens: 100, cost_usd: 0.8 },
+          ],
+          by_gateway: [
+            { gateway: "antigravity-t3", runs: 30, errors: 0, input_tokens: 700, cached_input_tokens: 6000, output_tokens: 300, cost_usd: 1.0 },
+            { gateway: "codex-t3", runs: 120, errors: 1, input_tokens: 500, cached_input_tokens: 2000, output_tokens: 100, cost_usd: 0.8 },
+          ],
+          by_model: [
+            { provider: "google", model: "gemini-4-helium", gateway: "antigravity-t3", calls: 20, input_tokens: 500, cached_input_tokens: 5000, output_tokens: 200, cost_usd: 0.9, last_used: "2027-01-01T00:00:00Z" },
+            { provider: "google", model: "gemini-4-helium", gateway: "antigravity-cli", calls: 10, input_tokens: 200, cached_input_tokens: 1000, output_tokens: 100, cost_usd: 0.3, last_used: "2027-01-01T00:00:00Z" },
+            { provider: "", model: "mystery", gateway: "9router", calls: 80, input_tokens: 100, cached_input_tokens: 0, output_tokens: 50, cost_usd: 2.8, last_used: "2027-01-01T00:00:00Z" },
+          ],
+        },
+      };
+    },
+  });
+  await nav(page, "Agents & models").click();
+  const board = page.getByRole("region", { name: "Usage leaderboard" });
+  const rows = board.locator(".leaderboard-row");
+  const barWidth = async idx => parseFloat(await rows.nth(idx).locator(".leaderboard-bar span").evaluate(el => el.style.width));
+  await expect(board).toContainText("Share of total tokens");
+  await expect(rows.nth(0)).toContainText("gemini-4-helium");
+  await expect(rows.nth(0)).toContainText("2 gateways");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).toHaveCount(1);
+  await expect(rows.nth(0)).toContainText("7,000");
+  await expect(rows.nth(0)).toContainText("98%");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).not.toContainText("events");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).not.toContainText("cost");
+  expect(await barWidth(0)).toBeCloseTo(100 * 7000 / 7150, 2);
+
+  await board.getByRole("group", { name: "Rank metric" }).getByRole("button", { name: "Events" }).click();
+  await expect(board).toContainText("Share of events");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).toHaveCount(1);
+  await expect(rows.nth(0)).toContainText("mystery");
+  await expect(rows.nth(0)).toContainText("73%");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).not.toContainText("tokens");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).not.toContainText("cost");
+  expect(await barWidth(0)).toBeCloseTo(100 * 80 / 110, 2);
+
+  await board.getByRole("group", { name: "Rank metric" }).getByRole("button", { name: "Cost" }).click();
+  await expect(board).toContainText("Share of estimated cost");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).toHaveCount(1);
+  await expect(rows.nth(0)).toContainText("mystery");
+  await expect(rows.nth(0)).toContainText("$2.80");
+  await expect(rows.nth(0)).toContainText("70%");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).not.toContainText("tokens");
+  await expect(rows.nth(0).locator(".leaderboard-stat")).not.toContainText("events");
+  expect(await barWidth(0)).toBeCloseTo(70, 2);
+
+  const grouping = board.getByRole("group", { name: "Leaderboard grouping" });
+  await grouping.getByRole("button", { name: "Provider" }).click();
+  await expect(rows.nth(0)).toContainText("unknown");
+  await grouping.getByRole("button", { name: "Agent" }).click();
+  await expect(rows.nth(0)).toContainText("antigravity");
+  await grouping.getByRole("button", { name: "Gateway" }).click();
+  await expect(rows.nth(0)).toContainText("antigravity-t3");
+});
+
+test("switching period keeps cards mounted and preserves Agents & models controls", async ({ page }) => {
+  let releaseDelayed;
+  const delayed = new Promise(resolve => { releaseDelayed = resolve; });
+  await mountConsole(page, {
+    override: async ({ key, url, result }) => {
+      const days = Number(url.searchParams.get("days"));
+      if (key === "overview" && days === 7) {
+        await delayed;
+        return { json: { ...result.overview, days: 7, bucket_hours: 24, period_totals: { ...result.overview.period_totals, events: 2400 } } };
+      }
+      if (key === "agents-models" && days === 30) {
+        await new Promise(resolve => setTimeout(resolve, 180));
+        return { json: { ...result["agents-models"], days: 30 } };
+      }
+    },
+  });
+
+  await expect(page.locator(".metrics > .card")).toHaveCount(4);
+  await page.getByRole("group", { name: "Reporting period" }).getByRole("button", { name: "7d" }).click();
+  await expect(page.locator(".loading-state")).toHaveCount(0);
+  await expect(page.locator(".metrics > .card")).toHaveCount(4);
+  await expect(page.locator(".metrics button strong").first()).toHaveText("1,727");
+  const refresh = page.locator(".period-refresh");
+  await expect(refresh).toHaveAttribute("aria-busy", "true");
+  await expect(refresh).toHaveAccessibleName("Refresh");
+  await expect(refresh).toHaveText("Refresh");
+  const position = await refresh.boundingBox();
+  releaseDelayed();
+  await expect(refresh).toHaveAttribute("aria-busy", "false");
+  expect(await refresh.boundingBox()).toEqual(position);
+  await expect(page.locator(".metrics button strong").first()).toHaveText("2,400");
+
+  await nav(page, "Agents & models").click();
+  const board = page.getByRole("region", { name: "Usage leaderboard" });
+  await board.getByRole("group", { name: "Leaderboard grouping" }).getByRole("button", { name: "Provider" }).click();
+  await board.getByRole("group", { name: "Rank metric" }).getByRole("button", { name: "Events" }).click();
+  await page.getByRole("group", { name: "Reporting period" }).getByRole("button", { name: "30d" }).click();
+  await expect(page.locator(".loading-state")).toHaveCount(0);
+  await expect(board).toBeVisible();
+  await expect(board).toContainText("Share of events · last 30 days");
+  await expect(board.getByRole("group", { name: "Leaderboard grouping" }).getByRole("button", { name: "Provider" })).toHaveAttribute("aria-pressed", "true");
 });

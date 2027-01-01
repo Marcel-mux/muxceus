@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { mountConsole } from "./console.mjs";
 
-const routes = ["overview", "live", "agents", "gateways", "devices", "files", "controls", "settings"];
+const routes = ["overview", "live", "agents", "projects", "gateways", "devices", "files", "controls", "settings"];
 
 const cases = [
   ...[320, 390, 768, 820, 1024, 1440].map(width => ({width, theme: "dark"})),

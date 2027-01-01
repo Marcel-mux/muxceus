@@ -1,4 +1,4 @@
-import { useId, useState, type PointerEvent } from "react";
+import { useEffect, useId, useState, type PointerEvent } from "react";
 import { EmptyState, fmtNum } from "../components/ui";
 
 export interface Bucket {
@@ -45,10 +45,27 @@ function Area({ values, top, name }: { values: number[]; top: number; name: stri
     const left = v - y[i - 1], right = y[i + 1] - v;
     return left * right > 0 ? Math.sign(left) * Math.min(Math.abs(left), Math.abs(right)) : 0;
   });
+  // SVG can interpolate paths only when their commands match. Split the original
+  // cubics into 29 segments (the 30d maximum), retaining every real sample.
+  const segments = Math.max(29, y.length - 1);
   let line = `M0,${y[0]}`;
   for (let i = 1; i < y.length; i++) {
-    const x = i * step;
-    line += ` C${x - step * 2 / 3},${y[i - 1] + tangent[i - 1] / 3} ${x - step / 3},${y[i] - tangent[i] / 3} ${x},${y[i]}`;
+    const parts = Math.round(i * segments / (y.length - 1)) - Math.round((i - 1) * segments / (y.length - 1));
+    const dx = step / parts;
+    let a = y[i - 1], b = a + tangent[i - 1] / 3;
+    let c = y[i] - tangent[i] / 3;
+    const end = y[i];
+    for (let remaining = parts; remaining > 0; remaining--) {
+      // De Casteljau subdivision at the next equally spaced x coordinate.
+      const mix = (u: number, v: number) => u + (v - u) / remaining;
+      const ab = mix(a, b), bc = mix(b, c), cd = mix(c, end);
+      const abc = mix(ab, bc), bcd = mix(bc, cd);
+      const x = i * step - (remaining - 1) * dx;
+      a = mix(abc, bcd);
+      b = bcd;
+      c = cd;
+      line += ` C${x - dx * 2 / 3},${ab} ${x - dx / 3},${abc} ${x},${a}`;
+    }
   }
   return <g className={name}>
     <defs><linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
@@ -66,7 +83,10 @@ function ChartCursor({ label, inputLabel, samples, previous, span, top }: {
 }) {
   const [selected, select] = useState<number | null>(null);
   const last = samples.length - 1;
-  const index = selected ?? last;
+  useEffect(() => {
+    select(null);
+  }, [samples.length, span, label]);
+  const index = Math.min(last, selected ?? last);
   const { start, value } = samples[index];
   const comparison = previous?.[index];
   const format = span >= 24 ? dateTime : clock;
@@ -102,6 +122,9 @@ export function AgentHeatmap({ values, start, days }: {
   values: number[]; start: number; days: number;
 }) {
   const [selected, select] = useState<number | null>(null);
+  useEffect(() => {
+    select(null);
+  }, [days, values.length]);
   const week = days === 7;
   const columns = days === 30 ? 30 : 24;
   const rows = values.length / columns;
@@ -110,7 +133,7 @@ export function AgentHeatmap({ values, start, days }: {
   const peak = Math.max(...values);
   // Bursts can be thousands of events above the median. Reserve zero for idle cells.
   const logPeak = Math.log1p(peak);
-  const index = selected ?? values.indexOf(peak);
+  const index = selected != null && selected < values.length ? selected : values.indexOf(peak);
   const from = start + index * cellMs;
   const to = from + cellMs;
   const endFormat = day.format(from) === day.format(to) ? clock : dateTime;
@@ -202,7 +225,7 @@ export function ActivityChart({ buckets, previous, days, bucketHours, metric, la
     </div>
     {empty && !prior.some(Boolean) ? <EmptyState title={noActivity} detail="This chart updates every 15 seconds." /> : <>
       {empty && <p className="dim">{noActivity}</p>}
-      <div className="plot area-plot" key={metric + days}>
+      <div className="plot area-plot">
         <Axis top={top} />
         <svg viewBox="0 0 600 200" preserveAspectRatio="none" aria-hidden="true">
           {prior.length > 0 && <Area values={prior} top={top} name="previous-area" />}

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  Activity, Blocks, FileDiff, LayoutDashboard, LogOut, Menu, Monitor, Network,
+  Activity, Blocks, FileDiff, FolderKanban, LayoutDashboard, LogOut, Menu, Monitor, Network,
   PanelLeftClose, PanelLeftOpen, Server, Settings, TerminalSquare, X,
 } from "lucide-react";
 import { apiFetch, errorMessage, SESSION_ENDED, useEventStream } from "./api";
 import { Brand } from "./components/Brand";
+import { useInstallButton } from "./components/InstallButton";
+import { useTabIndicator } from "./components/TabIndicator";
 import { useThemeToggle } from "./components/ThemeToggle";
 import { LoadState } from "./components/ui";
 import type { AuthState, PageKey, TrackEvent } from "./types";
@@ -12,6 +14,7 @@ import { LoginPage } from "./pages/LoginPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { LiveFeedPage } from "./pages/LiveFeedPage";
 import { AgentsModelsPage } from "./pages/AgentsModelsPage";
+import { ProjectsPage } from "./pages/ProjectsPage";
 import { GatewaysPage } from "./pages/GatewaysPage";
 import { DevicesSshPage } from "./pages/DevicesSshPage";
 import { FilesRollbackPage } from "./pages/FilesRollbackPage";
@@ -22,6 +25,7 @@ const pages = {
   overview: ["Overview", LayoutDashboard],
   live: ["Live feed", Activity],
   agents: ["Agents & models", Blocks],
+  projects: ["Projects", FolderKanban],
   gateways: ["Gateways", Server],
   devices: ["Devices & SSH", Network],
   files: ["Files & rollback", FileDiff],
@@ -30,14 +34,19 @@ const pages = {
 } as const;
 
 const groups: [string, PageKey[]][] = [
-  ["Monitoring", ["overview", "live", "agents"]],
+  ["Monitoring", ["overview", "live", "agents", "projects"]],
   ["Infrastructure", ["gateways", "devices", "files"]],
   ["Administration", ["controls", "settings"]],
 ];
 
-function currentPage(): PageKey {
-  const key = window.location.hash.slice(1);
-  return Object.hasOwn(pages, key) ? key as PageKey : "overview";
+function parseRoute(): { page: PageKey; project: string } {
+  const raw = window.location.hash.slice(1);
+  const qIdx = raw.indexOf("?");
+  const key = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const search = qIdx >= 0 ? raw.slice(qIdx + 1) : "";
+  const page = Object.hasOwn(pages, key) ? key as PageKey : "overview";
+  const project = new URLSearchParams(search).get("project")?.trim() || "";
+  return { page, project };
 }
 
 function MobileMenu({ open, close, children }: { open: boolean; close: () => void; children: React.ReactNode }) {
@@ -62,14 +71,39 @@ function MobileMenu({ open, close, children }: { open: boolean; close: () => voi
   );
 }
 
+function SidebarNav({ page, layoutKey, onSelect }: {
+  page: PageKey;
+  layoutKey: string;
+  onSelect: () => void;
+}) {
+  const { containerRef, indicatorRef } = useTabIndicator<HTMLElement>(page, '.nav-link[aria-current="page"]', layoutKey);
+  return (
+    <nav aria-label="Main" ref={containerRef} className="side-nav">
+      <span ref={indicatorRef} className="tab-indicator nav-indicator" aria-hidden="true" />
+      {groups.map(([label, keys]) => <div className="nav-group" key={label}>
+        <div className="nav-label">{label}</div>
+        {keys.map(key => {
+          const [name, Icon] = pages[key];
+          return <a key={key} href={`#${key}`} title={name} className="nav-link" aria-label={name}
+            aria-current={page === key ? "page" : undefined} onClick={onSelect}>
+            <Icon size={18} aria-hidden="true" /><span>{name}</span>
+          </a>;
+        })}
+      </div>)}
+    </nav>
+  );
+}
+
 export default function App() {
   const themeToggle = useThemeToggle();
+  const installButton = useInstallButton();
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [authError, setAuthError] = useState("");
   const [message, setMessage] = useState("");
   const [enrollment, setEnrollment] = useState<Enrollment | null>(null);
   const [signingOut, setSigningOut] = useState(false);
-  const [page, setPage] = useState(currentPage);
+  const [route, setRoute] = useState(parseRoute);
+  const page = route.page;
   const [menuOpen, setMenuOpen] = useState(false);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const [compact, setCompact] = useState(false);
@@ -99,7 +133,7 @@ export default function App() {
     const controller = new AbortController();
     const expired = () => endSession("Your session ended. Sign in again to continue.");
     const handleHash = () => {
-      setPage(currentPage());
+      setRoute(parseRoute());
       setMenuOpen(false);
       main.current?.focus({ preventScroll: true });
     };
@@ -132,7 +166,7 @@ export default function App() {
       await apiFetch("/api/auth/logout", { method: "POST" });
       endSession("");
       history.replaceState(null, "", location.pathname + location.search);
-      setPage("overview");
+      setRoute({ page: "overview", project: "" });
     } catch (err) {
       setAuthError("Could not sign out. " + errorMessage(err));
     } finally {
@@ -141,7 +175,7 @@ export default function App() {
   }
 
   if (!auth) {
-    return <main className="startup"><Brand /><LoadState label="your session" loading={!authError} error={authError} retry={() => checkAuth()} /></main>;
+    return <main className="startup">{authError && <Brand />}<LoadState label="your session" loading={!authError} error={authError} retry={() => checkAuth()} /></main>;
   }
   if (!auth.authenticated) {
     return <>
@@ -164,19 +198,9 @@ export default function App() {
       </button>
       <button type="button" className="icon-btn close-menu" onClick={() => setMenuOpen(false)} aria-label="Close menu"><X size={20} /></button>
     </div>
-    <nav aria-label="Main">
-      {groups.map(([label, keys]) => <div className="nav-group" key={label}>
-        <div className="nav-label">{label}</div>
-        {keys.map(key => {
-          const [name, Icon] = pages[key];
-          return <a key={key} href={`#${key}`} title={name} className="nav-link" aria-label={name}
-            aria-current={page === key ? "page" : undefined} onClick={() => setMenuOpen(false)}>
-            <Icon size={18} aria-hidden="true" /><span>{name}</span>
-          </a>;
-        })}
-      </div>)}
-    </nav>
+    <SidebarNav page={page} layoutKey={`${compact}:${menuOpen}`} onSelect={() => setMenuOpen(false)} />
     <div className="sidebar-foot">
+      {installButton}
       <div className="host"><Server size={16} />{hostLabel} {connection}</div>
       <div className="account">
         <Monitor size={18} aria-hidden="true" />
@@ -200,11 +224,12 @@ export default function App() {
         <main className="content" id="main" tabIndex={-1} ref={main}>
           {authError && <div className="alert alert-error" role="alert">{authError}</div>}
           {page === "overview" && <OverviewPage username={auth.username} hostLabel={hostLabel} />}
-          {page === "live" && <LiveFeedPage liveEvents={liveEvents} streamConnected={connected} />}
+          {page === "live" && <LiveFeedPage key={route.project || "all"} liveEvents={liveEvents} streamConnected={connected} initialProject={route.project} />}
           {page === "agents" && <AgentsModelsPage />}
+          {page === "projects" && <ProjectsPage />}
           {page === "gateways" && <GatewaysPage />}
           {page === "devices" && <DevicesSshPage />}
-          {page === "files" && <FilesRollbackPage />}
+          {page === "files" && <FilesRollbackPage key={route.project || "all"} initialProject={route.project} />}
           {page === "controls" && <ControlPanelPage />}
           {page === "settings" && <SettingsPage onSessionEnded={endSession} clientIp={auth.client_ip}
             onRotate={qr => {

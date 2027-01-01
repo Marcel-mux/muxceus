@@ -111,28 +111,47 @@ def _attribute_change(db: Database, file_path: str, project: str) -> tuple[str, 
     except OSError:
         pass
 
-    # 2. Check recent running/completed agent events within last 3 minutes matching project
-    cutoff = now_ms() - 180_000
+    # 2. Check recent agent events within last 3 minutes matching the SAME project.
+    # Never borrow completed or cross-project agent runs (avoids blaming T3 for SSH/manual edits).
+    now_val = now_ms()
+    cutoff = now_val - 180_000
     try:
         with db.read() as conn:
             row = conn.execute(
                 """
-                SELECT actor, agent, project, status FROM events
+                SELECT actor, agent FROM events
                 WHERE category = 'agent' AND ts_ms >= ? AND project = ?
-                ORDER BY ts_ms DESC LIMIT 1
+                ORDER BY ts_ms DESC, id DESC LIMIT 1
                 """,
                 (cutoff, project),
             ).fetchone()
             if row:
                 return str(row["actor"]), row["agent"], "inferred"
-            # Check any active running agent turn
+
+            # 3. Check a genuinely uncompleted running turn within last 10 minutes in the SAME project.
             row2 = conn.execute(
                 """
-                SELECT actor, agent, project FROM events
-                WHERE category = 'agent' AND status = 'running' AND ts_ms >= ?
-                ORDER BY ts_ms DESC LIMIT 1
+                SELECT e.actor, e.agent FROM events e
+                WHERE e.category = 'agent'
+                  AND e.status = 'running'
+                  AND e.project = ?
+                  AND e.ts_ms >= ?
+                  AND NOT (
+                    e.source = 't3code'
+                    AND json_valid(e.details_json)
+                    AND json_extract(e.details_json, '$.run_id') IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1 FROM events done
+                      WHERE done.source = 't3code'
+                        AND done.status IN ('completed', 'failed', 'cancelled')
+                        AND json_valid(done.details_json)
+                        AND json_extract(done.details_json, '$.run_id') = json_extract(e.details_json, '$.run_id')
+                        AND done.ts_ms >= e.ts_ms
+                    )
+                  )
+                ORDER BY e.ts_ms DESC, e.id DESC LIMIT 1
                 """,
-                (now_ms() - 600_000,),
+                (project, now_val - 600_000),
             ).fetchone()
             if row2:
                 return str(row2["actor"]), row2["agent"], "inferred"

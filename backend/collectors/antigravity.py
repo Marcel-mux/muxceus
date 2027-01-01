@@ -3,9 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
+import threading
+from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from backend.collectors.base import open_ro_sqlite, parse_ts_to_iso_ms
+from backend.collectors.discord_bindings import discord_bindings
 from backend.config import EXTERNAL_SOURCES
 from backend.db import Database
 from backend.event_bus import EventBus
@@ -14,6 +18,250 @@ from backend.redaction import infer_project_from_path, redact_text
 log = logging.getLogger("muxceus.collectors.antigravity")
 
 _NS_FRAC_RE = re.compile(r"(\.\d{6})\d+")
+_MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9._:/-]{2,80}$")
+_remote_cache_lock = threading.Lock()
+_remote_cache: dict[tuple[str, int, int, int, int], str | None] = {}
+_model_cache_lock = threading.Lock()
+_model_cache: dict[tuple[str, int, int, int, int], dict[str, object]] = {}
+
+
+def _iter_proto_fields(blob: bytes | None):
+    if not blob:
+        return
+    i = 0
+    n = len(blob)
+    try:
+        while i < n:
+            tag = 0
+            shift = 0
+            while True:
+                byte = blob[i]
+                i += 1
+                tag |= (byte & 0x7F) << shift
+                if byte < 0x80:
+                    break
+                shift += 7
+                if shift > 63:
+                    return
+            field_no = tag >> 3
+            wire_type = tag & 0x7
+            if wire_type == 0:
+                val = 0
+                shift = 0
+                while True:
+                    byte = blob[i]
+                    i += 1
+                    val |= (byte & 0x7F) << shift
+                    if byte < 0x80:
+                        break
+                    shift += 7
+                    if shift > 63:
+                        return
+                yield field_no, wire_type, val
+            elif wire_type == 1:
+                if i + 8 > n:
+                    return
+                yield field_no, wire_type, blob[i:i + 8]
+                i += 8
+            elif wire_type == 2:
+                length = 0
+                shift = 0
+                while True:
+                    byte = blob[i]
+                    i += 1
+                    length |= (byte & 0x7F) << shift
+                    if byte < 0x80:
+                        break
+                    shift += 7
+                    if shift > 63:
+                        return
+                if i + length > n:
+                    return
+                yield field_no, wire_type, blob[i:i + length]
+                i += length
+            elif wire_type == 5:
+                if i + 4 > n:
+                    return
+                yield field_no, wire_type, blob[i:i + 4]
+                i += 4
+            else:
+                return
+    except IndexError:
+        return
+
+
+def _has_proto_bytes_field(blob: bytes | None, target_field: int) -> bool:
+    for field_no, wire_type, val in _iter_proto_fields(blob):
+        if field_no == target_field and wire_type == 2 and val:
+            return True
+    return False
+
+
+def _db_file_sig(db_path: Path) -> tuple[str, int, int, int, int] | None:
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    try:
+        wst = db_path.with_name(db_path.name + "-wal").stat()
+        wsig = (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wsig = (0, 0)
+    return (str(db_path), st.st_mtime_ns, st.st_size, wsig[0], wsig[1])
+
+
+def _decode_model_string(val: object) -> str | None:
+    if not isinstance(val, (bytes, bytearray)):
+        return None
+    try:
+        text = bytes(val).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text if _MODEL_NAME_RE.match(text) else None
+
+
+def conversation_model_info(db_path: Path) -> dict[str, object]:
+    """Extract the latest model, variant (effort), and model_id from gen_metadata."""
+    key = _db_file_sig(db_path)
+    if key is None:
+        return {}
+    with _model_cache_lock:
+        cached = _model_cache.get(key)
+        if cached is not None:
+            return cached
+
+    info: dict[str, object] = {}
+    conn = open_ro_sqlite(db_path)
+    if conn:
+        try:
+            row = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
+            blob = row[0] if row else None
+            if blob:
+                for field_no, wire_type, val in _iter_proto_fields(blob):
+                    if wire_type != 2:
+                        continue
+                    if field_no == 1:
+                        for sub_no, sub_type, sub_val in _iter_proto_fields(val):
+                            if sub_no == 19 and sub_type == 2:
+                                model = _decode_model_string(sub_val)
+                                if model:
+                                    info["model"] = model
+                            elif sub_no == 3 and sub_type == 0 and isinstance(sub_val, int):
+                                info["model_id"] = sub_val
+                    elif field_no == 3:
+                        for sub_no, sub_type, sub_val in _iter_proto_fields(val):
+                            if sub_no == 28 and sub_type == 2:
+                                variant = _decode_model_string(sub_val)
+                                if variant:
+                                    info["model_variant"] = variant
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    with _model_cache_lock:
+        if len(_model_cache) > 1000:
+            for old_k in list(_model_cache.keys())[:200]:
+                _model_cache.pop(old_k, None)
+        _model_cache[key] = info
+    return info
+
+
+def remote_conversation_kind(db_path: Path) -> str | None:
+    """Return 'mobile' (source 18 JETBOX), 'remote' (Remote Control details), or None."""
+    key = _db_file_sig(db_path)
+    if key is None:
+        return None
+    with _remote_cache_lock:
+        if key in _remote_cache:
+            return _remote_cache[key]
+
+    kind: str | None = None
+    conn = open_ro_sqlite(db_path)
+    if conn:
+        try:
+            row = conn.execute("SELECT source FROM trajectory_meta LIMIT 1").fetchone()
+            if row and row[0] == 18:  # CORTEX_TRAJECTORY_SOURCE_JETBOX
+                kind = "mobile"
+            if kind is None:
+                for (blob,) in conn.execute("SELECT data FROM trajectory_metadata_blob"):
+                    if _has_proto_bytes_field(blob, 23):  # remote_control_details
+                        kind = "remote"
+                        break
+            if kind is None:
+                for (meta,) in conn.execute("SELECT metadata FROM steps WHERE step_type = 14"):
+                    if _has_proto_bytes_field(meta, 37):  # remote_control_details
+                        kind = "remote"
+                        break
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    with _remote_cache_lock:
+        if len(_remote_cache) > 1000:
+            for old_k in list(_remote_cache.keys())[:200]:
+                _remote_cache.pop(old_k, None)
+        _remote_cache[key] = kind
+    return kind
+
+
+def is_remote_conversation_db(db_path: Path) -> bool:
+    """Return True when a conversation DB was driven via Antigravity Remote Control (Android app or web)."""
+    return remote_conversation_kind(db_path) is not None
+
+
+def remote_conversation_kinds(conv_dir: Path | None = None) -> dict[str, str]:
+    target = conv_dir if conv_dir is not None else EXTERNAL_SOURCES.get("antigravity_conversations_dir")
+    if not target or not target.is_dir():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        for p in target.glob("*.db"):
+            kind = remote_conversation_kind(p)
+            if kind:
+                out[p.stem] = kind
+    except OSError:
+        pass
+    return out
+
+
+def remote_conversation_ids(conv_dir: Path | None = None) -> set[str]:
+    return set(remote_conversation_kinds(conv_dir))
+
+
+def _safe_conv_db(cid: str, conv_dir: Path | None = None) -> Path | None:
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return None
+    target = conv_dir if conv_dir is not None else EXTERNAL_SOURCES.get("antigravity_conversations_dir")
+    if not target:
+        return None
+    return target / f"{cid}.db"
+
+
+def is_remote_conversation(cid: str, conv_dir: Path | None = None) -> bool:
+    path = _safe_conv_db(cid, conv_dir)
+    return bool(path and is_remote_conversation_db(path))
+
+
+def classify_antigravity_gateway(
+    cid: str,
+    discord_ids: set[str],
+    remote_kind: str | None,
+) -> str:
+    if cid in discord_ids:
+        return "agy-gateway"
+    if remote_kind == "mobile":
+        return "antigravity-mobile"
+    if remote_kind == "remote":
+        return "antigravity-remote"
+    return "antigravity-cli"
+
+
+def discord_conversation_ids(db: Database | None = None, *, remember: bool = False) -> set[str]:
+    return discord_bindings(db, path=EXTERNAL_SOURCES.get("agy_state_json"),
+                            key="collector:antigravity:discord_conversations",
+                            field="conversation_id", remember=remember)
 
 
 def _project_from_workspace_uris(raw: str | None) -> str:
@@ -49,6 +297,7 @@ def collect_antigravity(db: Database, bus: EventBus) -> int:
         return 0
     emitted = 0
     try:
+        discord_ids = discord_conversation_ids(db, remember=True)
         state_key = "collector:antigravity"
         st = db.get_state(state_key, {})
         initialized = bool(st.get("initialized"))
@@ -86,6 +335,20 @@ def collect_antigravity(db: Database, bus: EventBus) -> int:
             status_raw = str(r["status"] or "")
             status = status_raw.removeprefix("CASCADE_RUN_STATUS_").lower() or "idle"
 
+            conv_db = _safe_conv_db(cid)
+            remote_kind = remote_conversation_kind(conv_db) if conv_db else None
+            model_info = conversation_model_info(conv_db) if conv_db else {}
+            details: dict[str, object] = {
+                "conversation_id": cid,
+                "title": title,
+                "step_count": steps,
+                "non_top_level": bool(r["non_top_level"]),
+            }
+            if model_info.get("model_variant"):
+                details["model_variant"] = model_info["model_variant"]
+            if model_info.get("model_id") is not None:
+                details["model_id"] = model_info["model_id"]
+
             ev = {
                 "ts": ts,
                 "ts_ms": ts_ms,
@@ -96,17 +359,13 @@ def collect_antigravity(db: Database, bus: EventBus) -> int:
                 "actor": actor,
                 "agent": "antigravity",
                 "provider": "google",
-                "gateway": "antigravity",
+                "model": model_info.get("model"),
+                "gateway": classify_antigravity_gateway(cid, discord_ids, remote_kind),
                 "project": proj,
                 "confidence": "exact",
                 "status": status,
                 "summary": f"{label} session '{title}' [{proj}] steps={steps}",
-                "details": {
-                    "conversation_id": cid,
-                    "title": title,
-                    "step_count": steps,
-                    "non_top_level": bool(r["non_top_level"]),
-                },
+                "details": details,
                 "dedup_key": f"ag:conv:{cid}:{steps}",
             }
             if bus.emit(ev, notify_discord=initialized and not bool(r["non_top_level"])) is not None:

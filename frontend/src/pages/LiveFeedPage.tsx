@@ -11,16 +11,16 @@ const baseSources = [
 ];
 const categories = ["agent", "model", "gateway", "file", "network", "security", "control"];
 const levels = ["critical", "warning", "info", "debug"];
-const defaults = { q: "", source: "", category: "", severity: "", hideNoise: true };
+const defaults = { q: "", source: "", category: "", severity: "", project: "", hideNoise: true };
 
-export function LiveFeedPage({ liveEvents, streamConnected }: {
-  liveEvents: TrackEvent[]; streamConnected: boolean;
+export function LiveFeedPage({ liveEvents, streamConnected, initialProject = "" }: {
+  liveEvents: TrackEvent[]; streamConnected: boolean; initialProject?: string;
 }) {
   const [draft, setDraft] = useState("");
-  const [filters, setFilters] = useState(defaults);
-  const { q, source, category, severity, hideNoise } = filters;
+  const [filters, setFilters] = useState({ ...defaults, project: initialProject });
+  const { q, source, category, severity, project, hideNoise } = filters;
   const params = new URLSearchParams({ limit: "120", hide_noise: String(hideNoise) });
-  for (const [key, value] of Object.entries({ q, source, category, severity })) {
+  for (const [key, value] of Object.entries({ q, source, category, severity, project })) {
     if (value) params.set(key, value);
   }
 
@@ -36,13 +36,13 @@ export function LiveFeedPage({ liveEvents, streamConnected }: {
     for (const ev of liveEvents) {
       if (events.has(ev.id) || (hideNoise && ev.action === "ssh_healthcheck") ||
           (source && ev.source !== source) || (category && ev.category !== category) ||
-          (severity && ev.severity !== severity)) continue;
+          (severity && ev.severity !== severity) || (project && ev.project !== project)) continue;
       events.set(ev.id, ev);
     }
   }
   const rows = [...events.values()].sort((a, b) => b.ts_ms - a.ts_ms || b.id - a.id).slice(0, 120);
   const sources = [...new Set([...baseSources, ...rows.map(ev => ev.source), ...(source ? [source] : [])])].sort();
-  const filtered = Boolean(q || source || category || severity);
+  const filtered = Boolean(q || source || category || severity || project);
 
   function search() {
     if (draft.trim() === q) reload();
@@ -85,6 +85,7 @@ export function LiveFeedPage({ liveEvents, streamConnected }: {
             <input type="checkbox" checked={hideNoise} onChange={e => setFilters({ ...filters, hideNoise: e.target.checked })} />
             Hide SSH health checks
           </label>
+          {project && <span className="badge badge-slate">Project: {project}</span>}
           <button className="btn btn-sm" disabled={!filtered && !draft && hideNoise}
             onClick={() => { setDraft(""); setFilters(defaults); }}>Clear filters</button>
         </div>

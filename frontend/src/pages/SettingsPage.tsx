@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { QrCode, Send } from "lucide-react";
 import { apiFetch, errorMessage, useResource } from "../api";
-import { ConfirmModal, LoadState, Modal, PageHeader, fmtBytes, fmtNum } from "../components/ui";
+import { BusyLabel, ConfirmModal, LoadState, Modal, PageHeader, fmtBytes, fmtNum } from "../components/ui";
 import type { DiscordStatus, RuntimeSettings, SnapshotStats } from "../types";
 import "./settings.css";
 
@@ -203,7 +203,7 @@ function SettingsEditor({ clientIp, onSessionEnded, onRotate, data, loading, rel
               </details>
               {discord.last_error && <p className="settings-error">{discord.last_error}</p>}
               <div><button className="btn" type="button" onClick={() => run("test")} disabled={disabled}>
-                <Send size={15} aria-hidden="true" /> {busy === "test" ? "Sending…" : "Send test message"}
+                <BusyLabel pending={busy === "test" ? "Sending…" : undefined}><Send size={15} aria-hidden="true" /> Send test message</BusyLabel>
               </button></div>
               {feedback("test")}
             </div>
@@ -262,7 +262,7 @@ function SettingsEditor({ clientIp, onSessionEnded, onRotate, data, loading, rel
           {feedback("save")}
           <div className="actions">
             {dirty && <button type="reset" className="btn" disabled={disabled}>Discard changes</button>}
-            <button className="btn btn-primary" type="submit" disabled={disabled || !dirty}>{busy === "save" ? "Saving…" : "Save settings"}</button>
+            <button className="btn btn-primary" type="submit" disabled={disabled || !dirty}><BusyLabel pending={busy === "save" ? "Saving…" : undefined}>Save settings</BusyLabel></button>
           </div>
         </div>
       </form>
@@ -298,7 +298,9 @@ function SettingsEditor({ clientIp, onSessionEnded, onRotate, data, loading, rel
           </div>
           <div className="settings-group">
             <div className="actions">
-              <button className="btn" disabled={disabled} onClick={() => { setQrError(""); setQrPassword(""); setQrPrompt(true); }}><QrCode size={15} aria-hidden="true" /> {busy === "show" ? "Loading…" : "Show QR code"}</button>
+              <button className="btn" disabled={disabled} onClick={() => { setQrError(""); setQrPassword(""); setQrPrompt(true); }}>
+                <BusyLabel pending={busy === "show" ? "Loading QR code…" : undefined}><QrCode size={15} aria-hidden="true" /> Show QR code</BusyLabel>
+              </button>
               <button className="btn btn-danger" disabled={disabled} onClick={() => setPending({
                 action: "rotate", title: "Rotate TOTP secret?", label: "Rotate secret",
                 description: "Your current codes will stop working and all sessions will end. Have your authenticator ready to scan the new QR code." + sessionWarning,

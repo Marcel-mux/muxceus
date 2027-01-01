@@ -26,6 +26,7 @@ def dashboard(tmp_path, monkeypatch):
     monkeypatch.setattr(app.discord_notifier, "status", lambda: {})
     monkeypatch.setattr(app, "load_t3_usage_summary", lambda: None)
     monkeypatch.setattr(app, "load_t3_codex_scan", lambda: None)
+    monkeypatch.setattr(app, "load_t3_antigravity", lambda **kwargs: None)
     return app
 
 
@@ -236,6 +237,35 @@ def test_usage_preserves_requests_and_unidentified_samples(dashboard):
     assert {r["gateway"]: r["input_tokens"] for r in report["by_model"]} == {"codex": 140, "9router": 200}
 
 
+def test_overview_model_share_summary_picks_top_three_by_tokens_and_aggregates_others(dashboard):
+    models = [
+        ("m-chatty", "p", 50, 100),
+        ("m-top1", "p", 2, 1000),
+        ("m-top2", "p", 3, 700),
+        ("m-top3", "p", 4, 400),
+        ("m-tail", "p", 1, 50),
+    ]
+    for model, provider, calls, tokens in models:
+        for i in range(calls):
+            dashboard.db.insert_event({
+                "source": "9router", "category": "model", "action": "llm_request",
+                "provider": provider, "model": model, "ts_ms": NOW - 1000 - i,
+                "input_tokens": tokens // calls,
+                "output_tokens": (tokens % calls) if i == 0 else 0,
+            })
+    result = dashboard.api_overview(days=1, sess={})
+    summary = result["model_share_summary"]
+    assert [(m["model"], m["tokens"]) for m in summary["top"]] == [
+        ("m-top1", 1000),
+        ("m-top2", 700),
+        ("m-top3", 400),
+    ]
+    assert summary["others"] == {"count": 2, "calls": 51, "tokens": 150}
+    assert summary["total_tokens"] == 2250
+    assert summary["total_calls"] == 60
+    assert result["top_models"][0]["model"] == "m-chatty"
+
+
 def test_t3_usage_summary_supplies_real_cache_and_cost_without_double_counting(dashboard, monkeypatch):
     # Raw codex thread event & antigravity run event exist in SQLite.
     dashboard.db.insert_event({
@@ -369,3 +399,233 @@ def test_codex_scan_cache_splits_codex_t3_and_mobile_with_real_rates(dashboard, 
     assert gws["codex-mobile"]["input_tokens"] == 200
     assert gws["codex-mobile"]["cost_usd"] == pytest.approx(0.0024)
     assert {m["gateway"] for m in report["by_model"]} == {"codex-t3", "codex-mobile"}
+
+
+@pytest.mark.parametrize("days", [1, 7, 30])
+def test_rolling_usage_matches_across_reports(dashboard, monkeypatch, tmp_path, days):
+    import json
+    from backend.collectors.usage_cache import load_t3_antigravity, load_t3_codex_scan
+
+    start = NOW - days * 24 * HOUR_MS
+    summary = {"timeZone": "Asia/Makassar", "buckets": [
+        {"day": "2027-01-15", "provider": agent, "model": model, "records": 99,
+         "totals": {"uncachedInputTokens": 999}, "categoryCostUsd": {"input": 9.99}}
+        for agent, model in [("codex", "gpt"), ("antigravity", "gemini")]
+    ]}
+    path = tmp_path / "scan.json"
+    sample = "/usage/codex-samples/t3"
+    old = {"p": "codex", "r": [[NOW - 1, 0, 0, 999, 0, 0, 0]]}
+    path.write_text(json.dumps({"models": ["old"], "files": {sample: old, "deleted": old}}))
+    times = [start - 1, start, NOW - 1, NOW, NOW + 1]
+    rows = [[ts, 0, 0, 10, 20, 0, 3] for ts in times]
+    path.with_suffix(".json.changes").write_text(json.dumps({
+        "models": ["gpt"], "files": {sample: {"p": "codex", "r": rows}, "deleted": None},
+    }))
+    ag = tmp_path / "ag.json"
+    calls = [row + [0, str(i), 42, 0, 2, [f"alias-{i}"]] for i, row in enumerate(rows)]
+    ag.write_text(json.dumps({"strings": ["", "gemini"], "databases": {
+        "/providers/antigravity/a": {"m": [[42, 1]], "c": calls},
+        "/other": {"m": [], "c": [
+            [NOW - 5, *rows[0][1:], 0, "copy", 42, 0, 2, ["alias-0"]],
+            [NOW - 4, *rows[1][1:], 0, "copy2", 42, 0, 2, ["alias-1"]],
+        ]},
+    }}))
+    monkeypatch.setattr(dashboard, "load_t3_usage_summary", lambda: summary)
+    monkeypatch.setattr(dashboard, "load_t3_codex_scan", lambda: load_t3_codex_scan(path))
+    monkeypatch.setattr(dashboard, "load_t3_antigravity", lambda **kwargs: load_t3_antigravity(ag, **kwargs))
+    report = dashboard.api_agents_models(days=days, sess={})
+    overview = dashboard.api_overview(days=days, sess={})
+    assert {r["gateway"] for r in report["by_gateway"]} == {"codex-t3", "antigravity-t3"}
+    assert {r["model"] for r in report["by_model"]} == {"gpt", "gemini"}
+    for group in (report["by_agent"], report["by_gateway"], report["by_model"], overview["top_models"]):
+        assert len(group) == 2
+        for row in group:
+            assert (row["input_tokens"], row["cached_input_tokens"], row["output_tokens"]) == (20, 40, 6)
+            assert row["cost_usd"] == pytest.approx(0.2)
+    assert [m["calls"] for m in overview["top_models"]] == [2, 2]
+    assert overview["period_totals"]["input_tokens"] == 40
+    assert overview["period_totals"]["cached_input_tokens"] == 80
+    assert overview["period_totals"]["output_tokens"] == 12
+
+
+def test_t3_models_are_not_truncated_after_merge(dashboard, monkeypatch):
+    models = [f"model-{i}" for i in range(41)]
+    rows = [[NOW - 1, i, 0, 1, 0, 0, 0] for i in range(len(models))]
+    scan = {"files": {"/usage/codex-samples/a": ({"p": "codex", "r": rows}, models)}}
+    monkeypatch.setattr(dashboard, "load_t3_codex_scan", lambda: scan)
+    report = dashboard.api_agents_models(days=30, sess={})
+    assert len(report["by_model"]) == len(models)
+    assert sum(r["input_tokens"] for r in report["by_model"]) == report["by_agent"][0]["input_tokens"]
+
+
+def test_codex_discord_binding_splits_cli_without_changing_agent_totals(dashboard, tmp_path, monkeypatch):
+    import json
+    from backend.collectors.codex import discord_thread_ids
+    from backend.config import EXTERNAL_SOURCES
+
+    state = tmp_path / "state.codex.json"
+    monkeypatch.setitem(EXTERNAL_SOURCES, "codex_state_json", state)
+    files = {}
+    for n, (source, origin) in enumerate([
+        ("vscode", "T3 Code"), ("vscode", "codex_chatgpt_android_remote"),
+        ("cli", "codex_cli_rs"), ("exec", "codex_exec"), ("exec", "codex_exec"),
+    ], 1):
+        path = tmp_path / f"{n}.jsonl"
+        path.write_text(json.dumps({"payload": {"id": f"tid-{n}", "source": source, "originator": origin}}))
+        files[str(path)] = ({"p": "codex", "r": [[NOW - 1, 0, 0, n, n * 10, 0, n * 2]]}, ["gpt"])
+    monkeypatch.setattr(dashboard, "load_t3_codex_scan", lambda: {"files": files})
+    before = dashboard.api_agents_models(days=1, sess={})
+    assert {g["gateway"]: g["input_tokens"] for g in before["by_gateway"]} == {
+        "codex-t3": 1, "codex-mobile": 2, "codex-cli": 12,
+    }
+    state.write_text(json.dumps({"channels": {"a": {"thread_id": "tid-4"}, "b": {"thread_id": None}}}))
+    assert discord_thread_ids(dashboard.db, remember=True) == {"tid-4"}
+    for content in [state.read_text(), '{"channels": {}}', '{']:
+        state.write_text(content)
+        report = dashboard.api_agents_models(days=1, sess={})
+        assert report["by_agent"] == before["by_agent"]
+        for group in ("by_gateway", "by_model"):
+            assert {r["gateway"]: r["input_tokens"] for r in report[group]} == {
+                "codex-t3": 1, "codex-mobile": 2, "codex-cli": 8, "codex-gateway": 4,
+            }
+        assert dashboard.api_overview(days=1, sess={})["top_models"][0]["tokens"] == 195
+
+
+def test_antigravity_discord_split_relabels_history_and_keeps_totals(dashboard, tmp_path, monkeypatch):
+    import json
+    from backend.collectors.antigravity import discord_conversation_ids
+    from backend.collectors.usage_cache import load_t3_antigravity
+    from backend.config import EXTERNAL_SOURCES
+
+    state = tmp_path / "state.agy.json"
+    monkeypatch.setitem(EXTERNAL_SOURCES, "agy_state_json", state)
+    cache = tmp_path / "usage.json"
+    databases = {}
+    for i, path in enumerate(["/providers/antigravity/a.db", "/cli/b.db", "/cli/c.db",
+                              "/.gemini/antigravity/conversations/d.db"], 1):
+        row = [NOW - i, 0, 0, i, i * 10, 0, i * 2, 0, str(i), 42, 0, 2, []]
+        databases[path] = {"c": [row]}
+    cache.write_text(json.dumps({"strings": ["gemini"], "databases": databases}))
+    monkeypatch.setattr(dashboard, "load_t3_antigravity", lambda **kw: load_t3_antigravity(cache, **kw))
+    for cid in ("b", "c"):
+        dashboard.db.insert_event({
+            "source": "antigravity", "category": "agent", "action": "conversation_activity",
+            "agent": "antigravity", "gateway": "antigravity", "details": {"conversation_id": cid},
+            "ts_ms": NOW - 100, "dedup_key": f"ag:conv:{cid}:1",
+        })
+    before = dashboard.api_agents_models(days=1, sess={})
+    state.write_text('{"channels":{"1":{"conversation_id":"b"},"2":{"conversation_id":"a"}}}')
+    discord_conversation_ids(dashboard.db, remember=True)
+    state.write_text('{"channels":{}}')
+    after = dashboard.api_agents_models(days=1, sess={})
+    assert after["by_agent"] == before["by_agent"]
+    for group in ("by_gateway", "by_model"):
+        assert {r["gateway"]: r["input_tokens"] for r in after[group]} == {
+            "antigravity-t3": 1, "agy-gateway": 2, "antigravity-cli": 3, "antigravity-desktop": 4,
+        }
+    assert {r["gateway"] for r in after["by_gateway"] if r["runs"] == 1} == {"antigravity-cli", "agy-gateway"}
+    assert dashboard.api_overview(days=1, sess={})["top_models"][0]["tokens"] == 130
+
+
+def test_antigravity_remote_split_relabels_history_and_keeps_totals(dashboard, tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from backend.collectors.usage_cache import load_t3_antigravity
+    from backend.config import EXTERNAL_SOURCES
+
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    monkeypatch.setitem(EXTERNAL_SOURCES, "antigravity_conversations_dir", conv_dir)
+    monkeypatch.setitem(EXTERNAL_SOURCES, "agy_state_json", tmp_path / "state.agy.json")
+
+    con = sqlite3.connect(conv_dir / "mob.db")
+    con.execute("CREATE TABLE trajectory_meta (source INTEGER)")
+    con.execute("INSERT INTO trajectory_meta VALUES (18)")
+    con.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+    con.execute("CREATE TABLE steps (step_type INTEGER, metadata BLOB)")
+    con.commit()
+    con.close()
+
+    con = sqlite3.connect(conv_dir / "rem.db")
+    con.execute("CREATE TABLE trajectory_meta (source INTEGER)")
+    con.execute("INSERT INTO trajectory_meta VALUES (1)")
+    con.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+    con.execute("INSERT INTO trajectory_metadata_blob VALUES (?)", (b"\xba\x01\x02\x10\x02",))
+    con.execute("CREATE TABLE steps (step_type INTEGER, metadata BLOB)")
+    con.commit()
+    con.close()
+
+    cache = tmp_path / "usage.json"
+    databases = {
+        "/providers/antigravity/t3.db": {"c": [[NOW - 1, 0, 0, 1, 10, 0, 2, 0, "1", 42, 0, 2, []]]},
+        str(conv_dir / "mob.db"): {"c": [[NOW - 2, 0, 0, 2, 20, 0, 4, 0, "2", 42, 0, 2, []]]},
+        str(conv_dir / "rem.db"): {"c": [[NOW - 3, 0, 0, 3, 30, 0, 6, 0, "3", 42, 0, 2, []]]},
+        str(conv_dir / "cli.db"): {"c": [[NOW - 4, 0, 0, 4, 40, 0, 8, 0, "4", 42, 0, 2, []]]},
+    }
+    cache.write_text(json.dumps({"strings": ["gemini"], "databases": databases}))
+    monkeypatch.setattr(dashboard, "load_t3_antigravity", lambda **kw: load_t3_antigravity(cache, **kw))
+
+    for cid in ("mob", "rem", "cli"):
+        dashboard.db.insert_event({
+            "source": "antigravity", "category": "agent", "action": "conversation_activity",
+            "agent": "antigravity", "gateway": "antigravity-remote", "details": {"conversation_id": cid},
+            "ts_ms": NOW - 100, "dedup_key": f"ag:conv:{cid}:1",
+        })
+
+    report = dashboard.api_agents_models(days=1, sess={})
+    assert {r["agent"]: r["input_tokens"] for r in report["by_agent"]} == {"antigravity": 10}
+    for group in ("by_gateway", "by_model"):
+        assert {r["gateway"]: r["input_tokens"] for r in report[group]} == {
+            "antigravity-t3": 1, "antigravity-mobile": 2, "antigravity-remote": 3, "antigravity-cli": 4,
+        }
+    assert {r["gateway"] for r in report["by_gateway"] if r["runs"] == 1} == {
+        "antigravity-mobile", "antigravity-remote", "antigravity-cli",
+    }
+
+
+def test_codex_runs_relabel_by_gateway_without_double_counting(dashboard, tmp_path, monkeypatch):
+    import json
+    from backend.collectors.codex import discord_thread_ids
+    from backend.config import EXTERNAL_SOURCES
+
+    state = tmp_path / "state.codex.json"
+    state.write_text(json.dumps({"channels": {"ch1": {"thread_id": "tid-discord"}}}))
+    monkeypatch.setitem(EXTERNAL_SOURCES, "codex_state_json", state)
+    discord_thread_ids(dashboard.db, remember=True)
+    state.write_text('{"channels": {}}')
+
+    rows = [
+        ("tid-t3", "codex-t3", "T3 Code", 100, 10),
+        ("tid-mob", "codex-t3", "codex_chatgpt_android_remote", 200, 20),
+        ("tid-discord", "codex-cli", "codex_exec", 300, 30),
+        ("tid-cli", "codex", "codex_cli_rs", 400, 40),
+    ]
+    for i, (tid, gw, orig, inp, out) in enumerate(rows):
+        dashboard.db.insert_event({
+            "source": "codex", "category": "agent", "action": "thread_activity",
+            "agent": "codex", "provider": "openai", "model": "gpt-6", "gateway": gw,
+            "details": {"thread_id": tid, "originator": orig},
+            "input_tokens": inp, "output_tokens": out, "cost_usd": 0.1 * (i + 1),
+            "ts_ms": NOW - 1000 - i, "dedup_key": f"codex:t:{tid}:{NOW - i}",
+        })
+    # Earlier snapshot for tid-discord to verify _usage_overlaps subtracts from the relabeled gateway.
+    dashboard.db.insert_event({
+        "source": "codex", "category": "agent", "action": "thread_activity",
+        "agent": "codex", "provider": "openai", "model": "gpt-6", "gateway": "codex-cli",
+        "details": {"thread_id": "tid-discord", "originator": "codex_exec"},
+        "input_tokens": 50, "output_tokens": 5, "cost_usd": 0.05,
+        "ts_ms": NOW - 2000, "dedup_key": f"codex:t:tid-discord:{NOW - 2000}",
+    })
+
+    report = dashboard.api_agents_models(days=1, sess={})
+    assert {r["agent"]: (r["runs"], r["input_tokens"], r["output_tokens"]) for r in report["by_agent"]} == {
+        "codex": (5, 1000, 100),
+    }
+    gws = {r["gateway"]: r for r in report["by_gateway"]}
+    assert set(gws) == {"codex-t3", "codex-mobile", "codex-gateway", "codex-cli"}
+    assert gws["codex-t3"]["runs"] == 1 and gws["codex-t3"]["input_tokens"] == 100
+    assert gws["codex-mobile"]["runs"] == 1 and gws["codex-mobile"]["input_tokens"] == 200
+    assert gws["codex-gateway"]["runs"] == 2 and gws["codex-gateway"]["input_tokens"] == 300
+    assert gws["codex-cli"]["runs"] == 1 and gws["codex-cli"]["input_tokens"] == 400
+    assert sum(g["runs"] for g in gws.values()) == report["by_agent"][0]["runs"]
+    assert sum(g["input_tokens"] for g in gws.values()) == report["by_agent"][0]["input_tokens"]

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0f1513" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>Offline · Muxceus</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0f1513;
+        --surface: #13221b;
+        --border: #263d32;
+        --text: #f2f5ec;
+        --muted: #bcc8ba;
+        --accent: #b4ff55;
+        --on-accent: #13210a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font: 15px/1.55 system-ui, -apple-system, sans-serif;
+      }
+      .card {
+        width: min(400px, 100%);
+        padding: 28px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        text-align: center;
+      }
+      img {
+        width: 56px;
+        height: 56px;
+        margin-bottom: 14px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 22px;
+        letter-spacing: -0.02em;
+      }
+      p {
+        margin: 0 0 20px;
+        color: var(--muted);
+      }
+      a {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        padding: 0 20px;
+        border-radius: 6px;
+        background: var(--accent);
+        color: var(--on-accent);
+        font-weight: 650;
+        text-decoration: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <img src="/icon-192.png" alt="Muxceus" width="56" height="56" />
+      <h1>Offline</h1>
+      <p>Cannot reach your Muxceus server right now. Check your connection and try again.</p>
+      <a href="/">Try again</a>
+    </main>
+  </body>
+</html>

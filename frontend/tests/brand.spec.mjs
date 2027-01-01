@@ -83,3 +83,50 @@ for (const reducedMotion of ["no-preference", "reduce"]) {
     }
   });
 }
+
+test("session and page loaders use the Crosshair mark and respect reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  let releaseSession, releaseOverview;
+  const session = new Promise(resolve => { releaseSession = resolve; });
+  const overview = new Promise(resolve => { releaseOverview = resolve; });
+  await mountConsole(page, { override: async ({ key }) => {
+    if (key === "auth/me") await session;
+    if (key === "overview") await overview;
+  } });
+  const loader = page.locator(".loading-state");
+  await expect(page.locator(".startup .brand")).toHaveCount(1);
+  await expect(loader.locator(".mark-core")).toHaveCSS("animation-name", "loading-lock");
+  await expect(loader.locator(".sr-only")).toHaveText("Loading your session…");
+  await expect(loader.locator(".sr-only")).toHaveCSS("clip-path", "inset(50%)");
+  releaseSession();
+  await expect(loader.locator(".sr-only")).toHaveText("Loading the overview…");
+  await expect(loader.locator(".mark-left")).toHaveCSS("animation-name", "loading-brackets");
+  await expect(page.locator(".loading-state .loading-mark")).toBeVisible();
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(loader.locator(".mark-core")).toHaveCSS("animation-name", "none");
+  await expect(loader.locator(".brand")).toBeVisible();
+  releaseOverview();
+  await expect(loader).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Refresh" })).toBeEnabled();
+});
+
+test("sign-in keeps its size while loading and shows a readable failure", async ({ page }) => {
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  await mountConsole(page, {
+    loggedIn: false,
+    override: ({ key }) => key === "auth/login" ? response : undefined,
+  });
+  await page.getByLabel("Password", { exact: true }).fill("test-only");
+  await page.getByLabel("Authenticator code").fill("012345");
+  const button = page.locator(".login-submit");
+  const before = await button.boundingBox();
+  await button.click();
+  await expect(button.locator(".loading-mark")).toBeVisible();
+  await expect(button).toHaveAccessibleName("Signing in…");
+  await expect(button.locator(".busy-placeholder")).toBeHidden();
+  expect(await button.boundingBox()).toEqual(before);
+  finish({ status: 401, json: { detail: "Invalid credentials" } });
+  await expect(page.getByRole("alert")).toContainText("Invalid credentials");
+  await expect(button).toHaveAccessibleName("Sign in");
+});

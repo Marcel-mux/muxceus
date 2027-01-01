@@ -5,7 +5,7 @@ import logging
 from typing import Any
 
 from backend.collectors.base import open_ro_sqlite, parse_ts_to_iso_ms
-from backend.config import EXTERNAL_SOURCES
+from backend.config import EXTERNAL_SOURCES, WATCH_ROOT
 from backend.db import Database
 from backend.event_bus import EventBus
 from backend.redaction import redact_text
@@ -28,10 +28,28 @@ def collect_t3code(db: Database, bus: EventBus) -> int:
         # Map projects & threads for human-readable labels
         projects: dict[str, str] = {}
         try:
-            for p in conn.execute("SELECT id, title FROM projection_projects"):
-                projects[str(p["id"])] = str(p["title"] or p["id"])
+            for p in conn.execute("SELECT project_id, title, workspace_root FROM projection_projects"):
+                pid = str(p["project_id"])
+                title = str(p["title"] or "").strip()
+                ws = str(p["workspace_root"] or "").strip()
+                scratch_root = str(WATCH_ROOT / ".t3" / "scratch").rstrip("/")
+                projects_root = str(WATCH_ROOT / "projects").rstrip("/")
+                if ws.rstrip("/") == scratch_root or title.lower() == "no project":
+                    projects[pid] = "t3-scratch"
+                elif ws and ("/projects/" in ws or "/.t3/projects/" in ws) and ws.rstrip("/") != projects_root:
+                    projects[pid] = ws.rstrip("/").rsplit("/", 1)[-1]
+                elif title and not title.startswith("/"):
+                    projects[pid] = title
+                elif ws:
+                    projects[pid] = ws.rstrip("/").rsplit("/", 1)[-1]
+                else:
+                    projects[pid] = pid
         except Exception:
-            pass
+            try:
+                for p in conn.execute("SELECT id, title FROM projection_projects"):
+                    projects[str(p["id"])] = str(p["title"] or p["id"])
+            except Exception:
+                pass
 
         threads: dict[str, dict[str, Any]] = {}
         try:

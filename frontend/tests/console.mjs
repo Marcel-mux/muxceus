@@ -43,12 +43,52 @@ export async function mountConsole(page, { loggedIn = true, empty = false, root 
   const total = key => hourly.reduce((sum, item) => sum + item[key], 0);
   const models = empty ? [] : ["atlas-2.0", "example-model", "local-model"].map((model, i) =>
     ({ model, provider: "local", calls: 43 - i * 7, tokens: 8100, input_tokens: 7600, cached_input_tokens: 4200, output_tokens: 500, cost_usd: 1.23, gateway: "9router", last_used: ts }));
+  const modelShareSummary = {
+    top: models.slice(0, 3).map(m => ({ model: m.model, provider: m.provider, calls: m.calls, tokens: m.tokens })),
+    others: null,
+    total_tokens: models.reduce((sum, m) => sum + m.tokens, 0),
+    total_calls: models.reduce((sum, m) => sum + m.calls, 0),
+  };
   const bans = { available: true, jails: [{jail: "sshd", currently_failed: 0, total_banned: 3, banned_ips: empty ? [] : ["192.0.2.87"]}] };
+  const projectsList = empty ? [] : [
+    {
+      key: "demo-api", filter_key: "demo-api", name: "demo-api", path: "/home/dev/projects/demo-api",
+      location: "workspace", exists: true, status: "active", sources: ["t3code", "workspace"], has_t3: true,
+      git: { is_repo: true, branch: "main", dirty_count: 2, last_commit_at: ts },
+      events: 905, agent_events: 434, file_changes: 471, alerts: 3, last_activity_ts: ts, last_activity_ms: now,
+    },
+    {
+      key: "demo-web", filter_key: "demo-web", name: "demo-web", path: "/home/dev/projects/demo-web",
+      location: "workspace", exists: true, status: "idle", sources: ["t3code", "workspace"], has_t3: true,
+      git: { is_repo: true, branch: "main", dirty_count: 0, last_commit_at: ts },
+      events: 0, agent_events: 0, file_changes: 0, alerts: 0, last_activity_ts: null, last_activity_ms: 0,
+    },
+    {
+      key: "docs-site", filter_key: "docs-site", name: "docs-site", path: "/home/dev/.t3/projects/docs-site",
+      location: "t3", exists: true, status: "idle", sources: ["t3-dir", "t3code"], has_t3: true,
+      git: null,
+      events: 0, agent_events: 0, file_changes: 0, alerts: 0, last_activity_ts: null, last_activity_ms: 0,
+    },
+  ];
   const result = {
+    projects: {
+      days: 0,
+      summary: {
+        total: projectsList.length,
+        active: projectsList.filter(p => p.status === "active").length,
+        idle: projectsList.filter(p => p.status === "idle").length,
+        missing: 0,
+        dirty_git: projectsList.filter(p => (p.git?.dirty_count ?? 0) > 0).length,
+        in_t3: projectsList.filter(p => p.has_t3).length,
+        system_buckets: empty ? 0 : 4,
+        system_events: empty ? 0 : 120,
+      },
+      projects: projectsList,
+    },
     overview: {
       days: 1, retention_days: 30, bucket_hours: 1,
       heatmap: heatmapFor(hourly, 6),
-      activity_series: hourly, previous_activity_series: previous, recent_events: events, top_models: models, snapshots, discord, db_size_bytes: 31245000,
+      activity_series: hourly, previous_activity_series: previous, recent_events: events, top_models: models, model_share_summary: modelShareSummary, snapshots, discord, db_size_bytes: 31245000,
       period_totals: { events: total("total"), alerts: total("alerts"), files: total("files"), agent_events: total("agents"), input_tokens: empty ? 0 : 121061, cached_input_tokens: empty ? 0 : 48200, output_tokens: empty ? 0 : 5360, cost_usd: empty ? 0 : 3.45 },
       units_summary: { units, active: Math.max(0, units.length - 1), total: units.length },
       devices_summary: { online: empty ? 0 : 3, total: empty ? 0 : 4 },
@@ -89,8 +129,16 @@ export async function mountConsole(page, { loggedIn = true, empty = false, root 
     const req = route.request();
     const url = new URL(req.url());
     if (url.host !== "console.test") return route.abort();
-    if (["/", "/favicon.svg", "/favicon-32.png", "/apple-touch-icon.png"].includes(url.pathname) || url.pathname.startsWith("/assets/")) {
-      return route.fulfill({ path: path.join(root, url.pathname === "/" ? "index.html" : url.pathname) });
+    const staticFiles = [
+      "/", "/favicon.svg", "/favicon-32.png", "/apple-touch-icon.png",
+      "/manifest.webmanifest", "/sw.js", "/offline.html",
+      "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png",
+    ];
+    if (staticFiles.includes(url.pathname) || url.pathname.startsWith("/assets/")) {
+      const contentType = url.pathname === "/manifest.webmanifest"
+        ? "application/manifest+json"
+        : url.pathname === "/sw.js" ? "text/javascript" : undefined;
+      return route.fulfill({ path: path.join(root, url.pathname === "/" ? "index.html" : url.pathname), contentType });
     }
     const key = url.pathname.slice(5);
     const method = req.method();

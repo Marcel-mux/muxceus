@@ -84,7 +84,7 @@ TRUSTED_PROXY_IPS = frozenset({"127.0.0.1", "::1", *_env_ip_list("MUXCEUS_TRUSTE
 
 WATCH_ROOT = Path(os.environ.get("MUXCEUS_WATCH_ROOT", str(HOME_DIR))).expanduser()
 WATCH_SEED_ROOTS = _env_paths("MUXCEUS_WATCH_SEED_ROOTS") or [WATCH_ROOT / "projects"]
-
+PROJECT_ROOTS = _env_paths("MUXCEUS_PROJECT_ROOTS")
 RETENTION_DAYS_DEFAULT = 30
 SNAPSHOT_MAX_FILE_BYTES = 512 * 1024  # 512 KB
 SNAPSHOT_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
@@ -153,6 +153,7 @@ DEFAULT_IGNORE_SUBSTRINGS = [
     f"{_HOME_STR}/.t3/userdata/antigravity-tmp/",
     f"{_HOME_STR}/.t3/userdata/server-browser/",
     f"{_HOME_STR}/.t3/userdata/providers/antigravity/",
+    f"{_HOME_STR}/.t3/userdata/usage/codex-samples/",
     f"{_HOME_STR}/.t3/caches/",
     f"{_HOME_STR}/.t3/userdata/providers/codex/",
     f"{_HOME_STR}/.hermes/cache/",
@@ -217,13 +218,26 @@ def _ext_path(env_key: str, default: Path) -> Path:
     return Path(val).expanduser() if val else default
 
 
+def _ext_path_opt(env_key: str) -> Path | None:
+    val = os.environ.get(env_key, "").strip()
+    return Path(val).expanduser() if val else None
+
+
 EXTERNAL_SOURCES = {
     "t3_db": _ext_path("MUXCEUS_T3_DB", HOME_DIR / ".t3/userdata/statev2.sqlite"),
     "t3_usage_summary": _ext_path("MUXCEUS_T3_USAGE_SUMMARY", HOME_DIR / ".t3/userdata/usage-summary-cache-v1.json"),
     "t3_usage_scan_cache": _ext_path("MUXCEUS_T3_USAGE_SCAN_CACHE", HOME_DIR / ".t3/userdata/usage-scan-cache-v23.json"),
+    "t3_usage_antigravity": _ext_path(
+        "MUXCEUS_T3_USAGE_ANTIGRAVITY",
+        HOME_DIR / ".t3/userdata/usage-antigravity-cache-v1.json",
+    ),
     "antigravity_summaries_db": _ext_path(
         "MUXCEUS_ANTIGRAVITY_SUMMARIES_DB",
         HOME_DIR / ".gemini/antigravity-cli/conversation_summaries.db",
+    ),
+    "antigravity_conversations_dir": _ext_path(
+        "MUXCEUS_ANTIGRAVITY_CONVERSATIONS_DIR",
+        HOME_DIR / ".gemini/antigravity-cli/conversations",
     ),
     "router9_db": _ext_path("MUXCEUS_ROUTER9_DB", HOME_DIR / ".9router/db/data.sqlite"),
     "hermes_db": _ext_path("MUXCEUS_HERMES_DB", HOME_DIR / ".hermes/state.db"),
@@ -232,6 +246,8 @@ EXTERNAL_SOURCES = {
     "hermes_gateway_log": _ext_path("MUXCEUS_HERMES_GATEWAY_LOG", HOME_DIR / ".hermes/logs/gateway.log"),
     "codex_state_db": _ext_path("MUXCEUS_CODEX_STATE_DB", HOME_DIR / ".codex/state_5.sqlite"),
     "codex_history_db": _ext_path("MUXCEUS_CODEX_HISTORY_DB", HOME_DIR / ".codex/thread_history_1.sqlite"),
+    "agy_state_json": _ext_path_opt("MUXCEUS_AGY_STATE_JSON"),
+    "codex_state_json": _ext_path_opt("MUXCEUS_CODEX_STATE_JSON"),
 }
 
 DISCORD_SNOWFLAKE_RE = re.compile(r"^\d{15,22}$")
