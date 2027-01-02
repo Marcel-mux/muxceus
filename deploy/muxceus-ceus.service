@@ -1,0 +1,69 @@
+[Unit]
+Description=Ceus - Isolated Private Assistant Worker for Muxceus
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muxceus-ceus
+Group=muxceus-ceus
+
+# Isolated state & Unix socket directories (no TCP port, outside /root)
+StateDirectory=muxceus-ceus
+StateDirectoryMode=0700
+RuntimeDirectory=muxceus-ceus
+RuntimeDirectoryMode=0750
+WorkingDirectory=/var/lib/muxceus-ceus/workspace
+
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/var/lib/muxceus-ceus
+Environment=CEUS_HOME=/var/lib/muxceus-ceus
+Environment=CEUS_WORKSPACE_DIR=/var/lib/muxceus-ceus/workspace
+Environment=CEUS_SOCKET_PATH=/run/muxceus-ceus/ceus.sock
+Environment=CEUS_SOCKET_GROUP=muxceus-ceus
+Environment=CEUS_SOCKET_MODE=0660
+Environment=CEUS_AGY_BIN=/usr/local/bin/agy
+Environment=CEUS_IDLE_TIMEOUT_SEC=600
+Environment=CEUS_TURN_TIMEOUT_SEC=120
+Environment=CEUS_MAX_OUTPUT_CHARS=32000
+Environment=CEUS_REQUIRE_NONROOT=1
+# Optional CLI model/effort overrides after inspecting `agy models` under muxceus-ceus:
+# Environment=CEUS_HELIUM_CLI_MODEL=gemini-helium-xhigh
+# Environment=CEUS_HYDROGEN_CLI_MODEL=gemini-4-hydrogen-xhigh
+# Environment=CEUS_CLI_EFFORT=xhigh
+
+# Packaged outside /root (pure Python stdlib, no Muxceus repo access needed)
+ExecStart=/usr/bin/python3 /opt/muxceus-ceus/ceus_worker.py
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+
+# Resource budget (~1 GB cap)
+MemoryHigh=768M
+MemoryMax=1G
+TasksMax=64
+CPUQuota=100%
+
+# Hardening & filesystem isolation from root, T3 Code, and Muxceus data
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=/root /home
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/muxceus-ceus /run/muxceus-ceus
+
+[Install]
+WantedBy=multi-user.target

@@ -100,7 +100,7 @@ def collect_codex(db: Database, bus: EventBus) -> int:
                 "confidence": "exact",
                 "input_tokens": int(r["tokens_used"] or 0),
                 "summary": f"Codex thread '{title}' [{r['model'] or '?'} / {r['reasoning_effort'] or '-'}] tokens={r['tokens_used'] or 0}",
-                "details": {"thread_id": tid, "cwd": cwd, "originator": str(r["originator"] or "")},
+                "details": {"title": title, "thread_id": tid, "cwd": cwd, "originator": str(r["originator"] or "")},
                 "dedup_key": f"codex:t:{tid}:{upd}",
             }
             if bus.emit(ev, notify_discord=initialized) is not None:

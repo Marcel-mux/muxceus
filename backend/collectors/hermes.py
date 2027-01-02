@@ -68,7 +68,7 @@ def collect_hermes(db: Database, bus: EventBus) -> int:
                     "output_tokens": int(r["output_tokens"] or 0),
                     "cost_usd": float(r["actual_cost_usd"] if r["actual_cost_usd"] is not None else (r["estimated_cost_usd"] or 0.0)),
                     "summary": f"Hermes ({src_plat}) session '{title}' [{r['model'] or '?'}] msgs={r['message_count']} tools={r['tool_call_count']}",
-                    "details": {"session_id": sid, "display_name": r["display_name"], "cwd": cwd},
+                    "details": {"title": title, "session_id": sid, "display_name": r["display_name"], "cwd": cwd},
                     "dedup_key": f"hermes:s:{sid}:{int(la)}",
                 }
                 if bus.emit(ev, notify_discord=initialized) is not None:
@@ -90,47 +90,49 @@ def collect_hermes(db: Database, bus: EventBus) -> int:
                 auth_offset = 0
             if not initialized and auth_offset == 0 and size > 16384:
                 auth_offset = max(0, size - 16384)
-            with auth_log.open("r", encoding="utf-8", errors="replace") as f:
+            with auth_log.open("rb") as f:
                 f.seek(auth_offset)
                 if not initialized and auth_offset > 0:
                     f.readline()  # align to full line
-                chunk = f.read()
+                while True:
+                    raw_ln = f.readline()
+                    if not raw_ln:
+                        break
+                    ln = raw_ln.decode("utf-8", errors="replace").strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                    except Exception:
+                        continue
+                    ev_name = str(obj.get("event") or "auth")
+                    ip = str(obj.get("ip") or "")
+                    uid = str(obj.get("user_id") or "unknown")
+                    ts, ts_ms = parse_ts_to_iso_ms(obj.get("ts"))
+                    dev = resolve_device_by_ip(db, ip) or ip
+                    is_fail = "fail" in ev_name.lower() or "deny" in ev_name.lower() or "invalid" in ev_name.lower()
+                    # ws_ticket_minted/refresh_success are low-noise operational records
+                    is_login = "login" in ev_name.lower() or is_fail
+                    sev = "warning" if is_fail else "info"
+                    ev = {
+                        "ts": ts,
+                        "ts_ms": ts_ms,
+                        "source": "hermes",
+                        "category": "network",
+                        "action": f"dashboard_{ev_name}",
+                        "severity": sev,
+                        "actor": uid,
+                        "gateway": "hermes-dashboard",
+                        "device_name": dev,
+                        "device_ip": ip,
+                        "confidence": "exact",
+                        "summary": f"Hermes dashboard {ev_name} by {uid} from {dev} ({ip})",
+                        "details": {"noise": not is_login},
+                        "dedup_key": f"hermes:auth:{ts}:{ev_name}:{ip}:{uid}",
+                    }
+                    if bus.emit(ev, notify_discord=initialized and is_login) is not None:
+                        emitted += 1
                 auth_offset = f.tell()
-            for ln in chunk.splitlines():
-                ln = ln.strip()
-                if not ln:
-                    continue
-                try:
-                    obj = json.loads(ln)
-                except Exception:
-                    continue
-                ev_name = str(obj.get("event") or "auth")
-                ip = str(obj.get("ip") or "")
-                uid = str(obj.get("user_id") or "unknown")
-                ts, ts_ms = parse_ts_to_iso_ms(obj.get("ts"))
-                dev = resolve_device_by_ip(db, ip) or ip
-                is_fail = "fail" in ev_name.lower() or "deny" in ev_name.lower() or "invalid" in ev_name.lower()
-                # ws_ticket_minted/refresh_success are low-noise operational records
-                is_login = "login" in ev_name.lower() or is_fail
-                sev = "warning" if is_fail else "info"
-                ev = {
-                    "ts": ts,
-                    "ts_ms": ts_ms,
-                    "source": "hermes",
-                    "category": "network",
-                    "action": f"dashboard_{ev_name}",
-                    "severity": sev,
-                    "actor": uid,
-                    "gateway": "hermes-dashboard",
-                    "device_name": dev,
-                    "device_ip": ip,
-                    "confidence": "exact",
-                    "summary": f"Hermes dashboard {ev_name} by {uid} from {dev} ({ip})",
-                    "details": {"noise": not is_login},
-                    "dedup_key": f"hermes:auth:{ts}:{ev_name}:{ip}:{uid}",
-                }
-                if bus.emit(ev, notify_discord=initialized and is_login) is not None:
-                    emitted += 1
         except Exception as e:
             log.warning("hermes auth log error: %s", e)
 
@@ -144,35 +146,37 @@ def collect_hermes(db: Database, bus: EventBus) -> int:
             if not initialized:
                 err_offset = size  # start live from tail
             else:
-                with err_log.open("r", encoding="utf-8", errors="replace") as f:
+                with err_log.open("rb") as f:
                     f.seek(err_offset)
-                    chunk = f.read()
+                    while True:
+                        raw_ln = f.readline()
+                        if not raw_ln:
+                            break
+                        ln = raw_ln.decode("utf-8", errors="replace").strip()
+                        if not ln:
+                            continue
+                        if "free_response_channels set in both" in ln or "no_thread_channels set in both" in ln:
+                            continue
+                        if "ERROR" in ln or "CRITICAL" in ln or "Traceback" in ln:
+                            ts, ts_ms = parse_ts_to_iso_ms(None)
+                            digest = hashlib.sha256(ln.encode("utf-8", errors="replace")).hexdigest()[:12]
+                            ev = {
+                                "ts": ts,
+                                "ts_ms": ts_ms,
+                                "source": "hermes",
+                                "category": "gateway",
+                                "action": "hermes_error",
+                                "severity": "warning",
+                                "actor": "hermes-gateway",
+                                "agent": "hermes",
+                                "gateway": "hermes-gateway",
+                                "confidence": "exact",
+                                "summary": redact_text(ln, 300),
+                                "dedup_key": f"hermes:err:{ts_ms}:{digest}",
+                            }
+                            if bus.emit(ev, notify_discord=True) is not None:
+                                emitted += 1
                     err_offset = f.tell()
-                for ln in chunk.splitlines():
-                    ln = ln.strip()
-                    if not ln:
-                        continue
-                    if "free_response_channels set in both" in ln or "no_thread_channels set in both" in ln:
-                        continue
-                    if "ERROR" in ln or "CRITICAL" in ln or "Traceback" in ln:
-                        ts, ts_ms = parse_ts_to_iso_ms(None)
-                        digest = hashlib.sha256(ln.encode("utf-8", errors="replace")).hexdigest()[:12]
-                        ev = {
-                            "ts": ts,
-                            "ts_ms": ts_ms,
-                            "source": "hermes",
-                            "category": "gateway",
-                            "action": "hermes_error",
-                            "severity": "warning",
-                            "actor": "hermes-gateway",
-                            "agent": "hermes",
-                            "gateway": "hermes-gateway",
-                            "confidence": "exact",
-                            "summary": redact_text(ln, 300),
-                            "dedup_key": f"hermes:err:{ts_ms}:{digest}",
-                        }
-                        if bus.emit(ev, notify_discord=True) is not None:
-                            emitted += 1
         except Exception as e:
             log.warning("hermes errors.log error: %s", e)
 

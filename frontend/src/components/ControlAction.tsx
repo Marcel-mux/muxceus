@@ -97,6 +97,13 @@ export function ControlAction({ action, onClose, onResult }: {
   );
 }
 
+function serviceKind(unit: string): "gateway" | "proxy" | "service" {
+  const name = unit.toLowerCase();
+  if (/(?:^|[-_.])(router|proxy)(?:$|[-_.])|\d+router/.test(name)) return "proxy";
+  if (/(?:^|[-_.])(gateway|bot)(?:$|[-_.])/.test(name)) return "gateway";
+  return "service";
+}
+
 function ServiceStatus({ state }: { state: string }) {
   const tone = state === "active" ? "emerald" : state === "failed" || state === "error" ? "rose" : "slate";
   return <span className={`badge badge-${tone}`}>{state}</span>;
@@ -134,7 +141,7 @@ export function ServiceTable({ units, showChecks = false, onRestart, disabled }:
                   <td data-label="Service">
                     <div>
                       <span className="mono">{unit.unit}</span>
-                      <div className="muted">{unit.scope}</div>
+                      <div className="muted">{showChecks ? `${unit.scope} · ${serviceKind(unit.unit)}` : unit.scope}</div>
                     </div>
                   </td>
                   <td data-label="State">

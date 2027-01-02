@@ -52,3 +52,13 @@ def test_attribute_change_never_borrows_cross_project_or_completed_runs(tmp_path
     assert fs_watcher._attribute_change(store, "/home/dev/projects/app-beta/frame.png", "app-beta") == (
         "unknown", None, "unknown",
     )
+
+
+def test_recent_interrupted_turn_is_not_a_file_author(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_mod, "ensure_data_dirs", lambda: None)
+    _empty_proc(monkeypatch)
+    store = db_mod.Database(tmp_path / "events.db")
+    for status in ("running", "interrupted"):
+        store.insert_event({"source": "t3code", "category": "agent", "actor": "t3:codex", "agent": "codex",
+                            "project": "demo", "status": status, "details": {"run_id": "r1"}})
+    assert fs_watcher._attribute_change(store, "/demo/app.py", "demo") == ("unknown", None, "unknown")

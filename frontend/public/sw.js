@@ -1,4 +1,4 @@
-const CACHE_NAME = "muxceus-shell-v1";
+const CACHE_NAME = "muxceus-shell-v2";
 const PRECACHE = [
   "/offline.html",
   "/manifest.webmanifest",

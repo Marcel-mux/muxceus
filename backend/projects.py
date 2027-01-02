@@ -388,7 +388,7 @@ def list_projects_inventory(
 
     results.sort(
         key=lambda item: (
-            -(item["events"] + item["file_changes"]),
+            -item["events"],  # File watcher events already contribute to this count.
             -item["last_activity_ms"],
             item["name"].lower(),
         )

@@ -12,6 +12,8 @@ export type PageKey =
 export interface AuthState {
   authenticated: boolean;
   username?: string;
+  is_ceus_owner?: boolean;
+  ceus_enabled?: boolean;
   require_totp: boolean;
   client_ip: string;
   device_name: string;
@@ -45,6 +47,8 @@ export interface TrackEvent {
   cost_usd?: number | null;
   summary: string;
   details_json?: string | null;
+  details?: unknown;
+  selected_model?: string | null;
   discord_sent?: number;
 }
 
@@ -212,4 +216,97 @@ export interface ProjectsResponse {
     system_events: number;
   };
   projects: ProjectRecord[];
+}
+
+export interface CeusModelOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface CeusStateInfo {
+  conversation_id: string | null;
+  selected_model: string;
+  last_compacted_at: string | null;
+  updated_at: string | null;
+}
+
+export interface CeusWorkerInfo {
+  available: boolean;
+  state: "ready" | "busy" | "offline" | "unavailable" | "disabled" | string;
+  reason: string;
+  binary_present?: boolean;
+  busy: boolean;
+  worker_alive: boolean;
+  idle_timeout_sec?: number;
+  isolated_home?: boolean;
+  non_root?: boolean;
+}
+
+export interface CeusMemoryBudget {
+  count: number;
+  max_count: number;
+  chars: number;
+  max_chars: number;
+  max_item_chars: number;
+}
+
+export interface CeusStatusResponse {
+  enabled: boolean;
+  state: CeusStateInfo;
+  default_model: string;
+  models: CeusModelOption[];
+  worker: CeusWorkerInfo;
+  unread_alerts: number;
+  memory_budget: CeusMemoryBudget;
+}
+
+export interface CeusMessage {
+  id: number;
+  conversation_id: string | null;
+  role: "user" | "assistant";
+  content: string;
+  model: string | null;
+  actual_model: string | null;
+  status: "complete" | "error" | "cancelled" | "truncated" | string;
+  error_code: string | null;
+  selected_event_id: number | null;
+  context_domains: string[];
+  cited_event_ids: number[];
+  input_tokens: number | null;
+  cached_input_tokens: number | null;
+  output_tokens: number | null;
+  thinking_tokens: number | null;
+  duration_ms: number | null;
+  created_ts: string;
+  created_ms: number;
+}
+
+export interface CeusMemoryItem {
+  id: number;
+  content: string;
+  category: "note" | "preference" | string;
+  created_ts: string;
+  created_ms: number;
+  updated_ts: string;
+}
+
+export interface CeusAlert {
+  id: number;
+  event_id: number | null;
+  group_key: string;
+  severity: "warning" | "critical" | "recovery";
+  status: "active" | "recovered";
+  source: string;
+  category: string;
+  action: string;
+  title: string;
+  summary: string;
+  occurrences: number;
+  first_ts: string;
+  first_ms: number;
+  last_ts: string;
+  last_ms: number;
+  dismissed_at: string | null;
+  read_at: string | null;
 }

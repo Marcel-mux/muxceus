@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { apiFetch, errorMessage, SESSION_ENDED, useEventStream } from "./api";
 import { Brand } from "./components/Brand";
+import { CeusPanel } from "./components/CeusPanel";
 import { useInstallButton } from "./components/InstallButton";
 import { useTabIndicator } from "./components/TabIndicator";
 import { useThemeToggle } from "./components/ThemeToggle";
@@ -26,7 +27,7 @@ const pages = {
   live: ["Live feed", Activity],
   agents: ["Agents & models", Blocks],
   projects: ["Projects", FolderKanban],
-  gateways: ["Gateways", Server],
+  gateways: ["Services", Server],
   devices: ["Devices & SSH", Network],
   files: ["Files & rollback", FileDiff],
   controls: ["Control panel", TerminalSquare],
@@ -211,8 +212,11 @@ export default function App() {
     </div>
   </>;
 
+  const isCeusOwner = Boolean(
+    auth.authenticated && (auth.ceus_enabled ?? false) && (auth.is_ceus_owner ?? auth.username === "admin"),
+  );
   return (
-    <div className={`app-shell${compact ? " compact" : ""}`}>
+    <div className={`app-shell${compact ? " compact" : ""}${isCeusOwner ? " has-ceus" : ""}`}>
       <a href="#main" className="skip" onClick={e => { e.preventDefault(); main.current?.focus(); }}>Skip to content</a>
       <aside className="sidebar">{navigation}</aside>
       <div className="main-area">
@@ -238,6 +242,7 @@ export default function App() {
             }} />}
         </main>
       </div>
+      {isCeusOwner && <CeusPanel key={auth.username} hostLabel={hostLabel} />}
     </div>
   );
 }

@@ -106,8 +106,8 @@
 }
 
 .leaderboard-rank.rank-3 {
-  background: color-mix(in srgb, var(--emerald) 16%, var(--surface-2));
-  color: var(--emerald);
+  background: color-mix(in srgb, var(--series-2) 12%, var(--surface-2));
+  color: var(--series-2);
 }
 
 .leaderboard-main {
@@ -160,7 +160,7 @@
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: color-mix(in srgb, var(--accent) 72%, var(--emerald));
+  background: color-mix(in srgb, var(--series-2) 82%, var(--text-muted));
   transform-origin: left;
   transition: transform .42s var(--report-ease), width .42s var(--report-ease), background-color .28s ease;
   @starting-style { transform: scaleX(0); }

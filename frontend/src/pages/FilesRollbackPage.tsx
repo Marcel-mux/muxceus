@@ -162,7 +162,7 @@ export function FilesRollbackPage({ initialProject = "" }: { initialProject?: st
             <select id="file-confidence" className="select" value={filters.confidence}
               onChange={e => setFilters({ ...filters, confidence: e.target.value, q: path.trim() })}>
               <option value="">All</option>
-              <option value="exact">Exact</option>
+              <option value="exact">Path match</option>
               <option value="inferred">Inferred</option>
               <option value="unknown">Unknown</option>
             </select>
@@ -218,7 +218,7 @@ export function FilesRollbackPage({ initialProject = "" }: { initialProject?: st
                         <td data-label="Actor">
                           <div>
                             <div>{change.actor}</div>
-                            <span className="nowrap"><span className="sr-only">Confidence </span><ConfidenceBadge confidence={change.confidence} /></span>
+                            <span className="nowrap"><span className="sr-only">Confidence </span><ConfidenceBadge confidence={change.confidence === "exact" ? "Path match" : change.confidence} /></span>
                           </div>
                         </td>
                         <td data-label="Size after" className="muted">{fmtBytes(change.size_after)}</td>
@@ -247,7 +247,7 @@ export function FilesRollbackPage({ initialProject = "" }: { initialProject?: st
       {file && selected?.mode === "details" && (
         <Modal title="Change details" onClose={() => setSelected(null)}>
           <p className="mono">{file.file_path}</p>
-          <p className="muted">{fmtTime(file.ts)} · {file.op} · {file.actor} ({file.confidence})</p>
+          <p className="muted">{fmtTime(file.ts)} · {file.op} · {file.actor} ({file.confidence === "exact" ? "path match" : file.confidence})</p>
           <p>Size before {fmtBytes(file.size_before)} · Size after {fmtBytes(file.size_after)}</p>
           {file.rolled_back_at && <p>Rolled back {fmtTime(file.rolled_back_at)}</p>}
           {file.is_sensitive ? <p>Only metadata is available for this sensitive file.</p> : <DiffViewer diff={file.diff_summary} />}

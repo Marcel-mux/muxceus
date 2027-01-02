@@ -39,7 +39,7 @@ test("the palette persists through sign-in and reload and can be switched in the
   await password.fill("test-value");
   await page.getByRole("button", { name: "Switch to light mode" }).click();
   await expect(root).toHaveCSS("--accent", /^#347a16$/i);
-  await expect(themeColor).toHaveAttribute("content", "#eef2e9");
+  await expect(themeColor).toHaveAttribute("content", "#f5f5f2");
   await expect(password).toHaveValue("test-value");
   await page.getByLabel("Authenticator code").fill("123456");
   await page.getByRole("button", { name: "Sign in" }).click();
@@ -51,7 +51,7 @@ test("the palette persists through sign-in and reload and can be switched in the
   await page.getByRole("button", { name: "Menu", exact: true }).click();
   await page.getByRole("button", { name: "Switch to dark mode" }).click();
   await expect(root).toHaveAttribute("data-theme", "dark");
-  await expect(themeColor).toHaveAttribute("content", "#0f1513");
+  await expect(themeColor).toHaveAttribute("content", "#101113");
   await page.reload();
   await expect(page.locator("h1")).toHaveText("Overview");
   await expect(root).toHaveAttribute("data-theme", "dark");

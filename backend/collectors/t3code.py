@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from typing import Any
 
 from backend.collectors.base import open_ro_sqlite, parse_ts_to_iso_ms
@@ -11,6 +12,55 @@ from backend.event_bus import EventBus
 from backend.redaction import redact_text
 
 log = logging.getLogger("muxceus.collectors.t3code")
+
+
+def _model_column(conn: sqlite3.Connection) -> str:
+    # Older T3 databases do not have the run payload. Read only the model name.
+    if any(c[1] == "payload_json" for c in conn.execute("PRAGMA table_info(orchestration_v2_projection_runs)")):
+        return """CASE WHEN json_valid(payload_json)
+                      THEN CASE WHEN json_type(payload_json, '$.modelSelection.model') = 'text'
+                                THEN json_extract(payload_json, '$.modelSelection.model') END END"""
+    return "NULL"
+
+
+def _model_name(value: Any) -> str | None:
+    return redact_text(value.strip(), 120) if isinstance(value, str) and value.strip() else None
+
+
+def enrich_t3_runs(events: list[dict[str, Any]]) -> None:
+    """Resolve old run selections by exact run ID without rewriting historical events."""
+    missing: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        if event["source"] != "t3code" or event["category"] != "agent":
+            continue
+        try:
+            details = json.loads(event.get("details_json") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(details, dict) or "selected_model" in details:
+            continue
+        run_id = details.get("run_id")
+        if isinstance(run_id, str) and run_id:
+            missing.setdefault(run_id, []).append(event)
+    if not missing:
+        return
+    conn = open_ro_sqlite(EXTERNAL_SOURCES["t3_db"])
+    if not conn:
+        return
+    try:
+        conn.execute("PRAGMA busy_timeout=100")
+        marks = ",".join("?" for _ in missing)
+        for row in conn.execute(
+            f"SELECT run_id, {_model_column(conn)} AS model FROM orchestration_v2_projection_runs WHERE run_id IN ({marks})",
+            tuple(missing),
+        ):
+            if model := _model_name(row["model"]):
+                for event in missing[row["run_id"]]:
+                    event["selected_model"] = model
+    except sqlite3.Error:
+        log.debug("T3 run model lookup unavailable", exc_info=True)
+    finally:
+        conn.close()
 
 
 def collect_t3code(db: Database, bus: EventBus) -> int:
@@ -62,8 +112,9 @@ def collect_t3code(db: Database, bus: EventBus) -> int:
 
         limit = 40 if not initialized else 60
         rows = conn.execute(
-            """
-            SELECT run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, completed_at
+            f"""
+            SELECT run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, completed_at,
+                   {_model_column(conn)} AS selected_model
             FROM orchestration_v2_projection_runs
             ORDER BY requested_at DESC
             LIMIT ?
@@ -83,10 +134,13 @@ def collect_t3code(db: Database, bus: EventBus) -> int:
             proj_name = projects.get(proj_id) or (proj_id[:12] if proj_id else "t3-code")
             title = redact_text(str(th.get("title") or "Untitled thread"), 120)
             provider = str(r["provider_instance_id"] or r["provider"] or "unknown")
+            # A run selection is not a usage record. Keep it out of model token aggregates.
+            selected_model = _model_name(r["selected_model"])
+            selection = f" · selected model {selected_model}" if selected_model else ""
             # Friendly agent bucket
             low_p = provider.lower()
             agent = "codex" if "codex" in low_p else ("antigravity" if "antigravity" in low_p or "agy" in low_p else "t3-agent")
-            ts_raw = r["completed_at"] if status in ("completed", "failed", "cancelled") and r["completed_at"] else r["requested_at"]
+            ts_raw = r["completed_at"] if status in ("completed", "failed", "cancelled", "interrupted") and r["completed_at"] else r["requested_at"]
             ts, ts_ms = parse_ts_to_iso_ms(ts_raw)
             duration_ms = None
             if r["requested_at"] and r["completed_at"]:
@@ -112,8 +166,8 @@ def collect_t3code(db: Database, bus: EventBus) -> int:
                 "confidence": "exact",
                 "status": status,
                 "duration_ms": duration_ms,
-                "summary": f"T3 Code run #{r['ordinal']} ({status}) on '{title}' [{provider}]",
-                "details": {"run_id": run_id, "thread_id": str(r["thread_id"]), "title": title},
+                "summary": f"T3 Code run #{r['ordinal']} ({status}) on '{title}' [{provider}]{selection}",
+                "details": {"run_id": run_id, "thread_id": str(r["thread_id"]), "title": title, "selected_model": selected_model},
                 "dedup_key": f"t3:run:{run_id}:{status}",
             }
             if bus.emit(ev, notify_discord=initialized) is not None:

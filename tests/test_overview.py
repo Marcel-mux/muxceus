@@ -46,6 +46,7 @@ def test_empty_overview_has_zero_totals_and_contiguous_hours(dashboard):
         {"bucket_ms": t, "total": 0, "files": 0, "alerts": 0, "agents": 0}
         for t in range(START - 24 * HOUR_MS, NOW, HOUR_MS)
     ]
+    assert result["by_gateway"] == []
 
 
 @pytest.mark.parametrize("days, minutes, count", [(1, 10, 144), (7, 60, 168), (30, 180, 240)])
@@ -362,6 +363,8 @@ def test_t3_usage_summary_supplies_real_cache_and_cost_without_double_counting(d
     assert gateways["hermes-cron"]["input_tokens"] == 160
     assert gateways["hermes-cron"]["cached_input_tokens"] == 90
     assert {m["gateway"] for m in report_7d["by_model"]} >= {"antigravity-t3", "antigravity", "codex", "hermes-cron"}
+    assert overview["by_gateway"] == report_1d["by_gateway"]
+    assert app_module.api_overview(days=7, sess={})["by_gateway"] == report_7d["by_gateway"]
 
 
 def test_codex_scan_cache_splits_codex_t3_and_mobile_with_real_rates(dashboard, monkeypatch, tmp_path):
@@ -399,6 +402,7 @@ def test_codex_scan_cache_splits_codex_t3_and_mobile_with_real_rates(dashboard, 
     assert gws["codex-mobile"]["input_tokens"] == 200
     assert gws["codex-mobile"]["cost_usd"] == pytest.approx(0.0024)
     assert {m["gateway"] for m in report["by_model"]} == {"codex-t3", "codex-mobile"}
+    assert dashboard.api_overview(days=1, sess={})["by_gateway"] == report["by_gateway"]
 
 
 @pytest.mark.parametrize("days", [1, 7, 30])
@@ -436,6 +440,7 @@ def test_rolling_usage_matches_across_reports(dashboard, monkeypatch, tmp_path, 
     report = dashboard.api_agents_models(days=days, sess={})
     overview = dashboard.api_overview(days=days, sess={})
     assert {r["gateway"] for r in report["by_gateway"]} == {"codex-t3", "antigravity-t3"}
+    assert overview["by_gateway"] == report["by_gateway"]
     assert {r["model"] for r in report["by_model"]} == {"gpt", "gemini"}
     for group in (report["by_agent"], report["by_gateway"], report["by_model"], overview["top_models"]):
         assert len(group) == 2
@@ -581,6 +586,7 @@ def test_antigravity_remote_split_relabels_history_and_keeps_totals(dashboard, t
     assert {r["gateway"] for r in report["by_gateway"] if r["runs"] == 1} == {
         "antigravity-mobile", "antigravity-remote", "antigravity-cli",
     }
+    assert dashboard.api_overview(days=1, sess={})["by_gateway"] == report["by_gateway"]
 
 
 def test_codex_runs_relabel_by_gateway_without_double_counting(dashboard, tmp_path, monkeypatch):
@@ -629,3 +635,115 @@ def test_codex_runs_relabel_by_gateway_without_double_counting(dashboard, tmp_pa
     assert gws["codex-cli"]["runs"] == 1 and gws["codex-cli"]["input_tokens"] == 400
     assert sum(g["runs"] for g in gws.values()) == report["by_agent"][0]["runs"]
     assert sum(g["input_tokens"] for g in gws.values()) == report["by_agent"][0]["input_tokens"]
+    assert dashboard.api_overview(days=1, sess={})["by_gateway"] == report["by_gateway"]
+
+
+def test_feed_filters_and_sensitive_file_counts(dashboard):
+    for category, source in [("agent", "codex"), ("model", "9router"), ("gateway", "9router"),
+                             ("security", "ssh"), ("file", "fs-watcher"), ("security", "fs-watcher")]:
+        dashboard.db.insert_event({
+            "category": category, "source": source, "ts_ms": NOW - 1,
+            "severity": "warning" if category == "security" else "info",
+            "file_path": "/sample" if source == "fs-watcher" else None,
+        })
+    activity = dashboard.api_events(category="agent_model", limit=2, sess={})["events"]
+    assert [row["category"] for row in activity] == ["model", "agent"]
+    files = dashboard.api_events(category="file_changes", limit=10, sess={})["events"]
+    assert [row["category"] for row in files] == ["security", "file"]
+    report = dashboard.api_overview(sess={})
+    assert report["period_totals"]["files"] == sum(report["heatmap"]["files"]) == 2
+    assert report["period_totals"]["alerts"] == 2
+    assert report["period_totals"]["events"] == 6
+
+
+def test_non_t3_models_are_not_truncated_before_ranking(dashboard):
+    for i in range(45):
+        dashboard.db.insert_event({"source": "9router", "category": "model", "model": f"model-{i}",
+                                   "ts_ms": NOW - 1, "input_tokens": i + 1})
+    models = dashboard.api_agents_models(days=1, sess={})["by_model"]
+    assert len(models) == 45
+    assert sum(m["input_tokens"] for m in models) == dashboard.api_overview(sess={})["model_share_summary"]["total_tokens"]
+
+
+def test_collector_failure_does_not_skip_other_sources(dashboard, monkeypatch, caplog):
+    def fail(*args):
+        raise RuntimeError("temporarily unavailable")
+
+    monkeypatch.setattr(dashboard, "collect_network", fail)
+    for name in ("t3code", "antigravity", "router9", "hermes", "codex", "gateways"):
+        monkeypatch.setattr(dashboard, f"collect_{name}", lambda db, bus: 1)
+    counts = dashboard._run_sync_collectors()
+    assert "Collector network failed" in caplog.text
+    assert len(counts) == 6 and counts["gateways"] == 1
+
+
+@pytest.mark.parametrize("days", [1, 7, 30])
+def test_overview_and_agents_models_gateway_parity_and_single_pass(dashboard, monkeypatch, days):
+    from backend.collectors.codex import discord_thread_ids
+    from backend.config import EXTERNAL_SOURCES
+    import json
+
+    state = dashboard.db.path.parent / "state.codex.json"
+    state.write_text(json.dumps({"channels": {"c1": {"thread_id": "tid-disc"}}}))
+    monkeypatch.setitem(EXTERNAL_SOURCES, "codex_state_json", state)
+    discord_thread_ids(dashboard.db, remember=True)
+    state.write_text('{"channels": {}}')
+
+    # Events spanning 24h, 7d, and 30d boundaries, including relabeled Codex Discord,
+    # Hermes snapshot overlaps, 9router, and generic t3code events.
+    day_ms = 24 * HOUR_MS
+    samples = [
+        (NOW - 1000, {"source": "codex", "category": "agent", "action": "thread_activity", "agent": "codex", "gateway": "codex-cli", "details": {"thread_id": "tid-disc", "originator": "codex_exec"}, "input_tokens": 120, "output_tokens": 12, "cost_usd": 0.12, "dedup_key": f"codex:t:tid-disc:{NOW - 1000}"}),
+        (NOW - 2000, {"source": "codex", "category": "agent", "action": "thread_activity", "agent": "codex", "gateway": "codex-cli", "details": {"thread_id": "tid-disc", "originator": "codex_exec"}, "input_tokens": 50, "output_tokens": 5, "cost_usd": 0.05, "dedup_key": f"codex:t:tid-disc:{NOW - 2000}"}),
+        (NOW - 1500, {"source": "hermes", "category": "agent", "action": "session_activity", "agent": "hermes", "gateway": "hermes-cron", "model": "h1", "details": {"session_id": "hs1"}, "input_tokens": 200, "cached_input_tokens": 80, "output_tokens": 20, "cost_usd": 0.04, "dedup_key": f"hermes:s:hs1:{NOW - 1500}"}),
+        (NOW - 3 * day_ms, {"source": "hermes", "category": "agent", "action": "session_activity", "agent": "hermes", "gateway": "hermes-cron", "model": "h1", "details": {"session_id": "hs1"}, "input_tokens": 90, "cached_input_tokens": 30, "output_tokens": 10, "cost_usd": 0.02, "dedup_key": f"hermes:s:hs1:{NOW - 3 * day_ms}"}),
+        (NOW - 10 * day_ms, {"source": "9router", "category": "model", "action": "llm_request", "gateway": "9router", "model": "local-m", "input_tokens": 400, "cached_input_tokens": 100, "output_tokens": 50, "cost_usd": 0.002}),
+        (NOW - 500, {"source": "t3code", "category": "agent", "action": "run_completed", "agent": "antigravity", "gateway": "t3code"}),
+    ]
+    for ts, payload in samples:
+        dashboard.db.insert_event({"ts_ms": ts, **payload})
+
+    # Verify _t3_usage and _usage_overlaps are each called once per /api/overview request.
+    counts = {"t3": 0, "overlaps": 0, "cx_ids": 0}
+    orig_t3 = dashboard._t3_usage
+    orig_overlaps = dashboard._usage_overlaps
+    orig_cx_ids = dashboard.discord_thread_ids
+
+    def spy_t3(*args, **kwargs):
+        counts["t3"] += 1
+        return orig_t3(*args, **kwargs)
+
+    def spy_overlaps(*args, **kwargs):
+        counts["overlaps"] += 1
+        yield from orig_overlaps(*args, **kwargs)
+
+    def spy_cx_ids(*args, **kwargs):
+        counts["cx_ids"] += 1
+        return orig_cx_ids(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard, "_t3_usage", spy_t3)
+    monkeypatch.setattr(dashboard, "_usage_overlaps", spy_overlaps)
+    monkeypatch.setattr(dashboard, "discord_thread_ids", spy_cx_ids)
+
+    overview = dashboard.api_overview(days=days, sess={})
+    assert counts == {"t3": 1, "overlaps": 1, "cx_ids": 1}
+
+    report = dashboard.api_agents_models(days=days, sess={})
+    assert overview["by_gateway"] == report["by_gateway"]
+    assert "top_models" in overview
+    assert "model_share_summary" in overview
+    if days == 1:
+        assert "totals" in overview
+    else:
+        assert "totals" not in overview
+    gws = {g["gateway"]: g for g in overview["by_gateway"]}
+    assert gws["codex-gateway"]["input_tokens"] == 120
+    assert gws["antigravity-t3"]["runs"] == 1
+    if days >= 7:
+        assert gws["hermes-cron"]["input_tokens"] == 200
+    else:
+        assert gws["hermes-cron"]["input_tokens"] == 110
+    if days >= 30:
+        assert gws["9router"]["input_tokens"] == 400
+    else:
+        assert "9router" not in gws

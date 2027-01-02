@@ -7,7 +7,7 @@ const writes = requests => requests.filter(r => r.method !== "GET").map(r => [r.
 
 test("file filters apply together and clear back to the full history", async ({ page }) => {
   const requests = await mountConsole(page);
-  await visit(page, "View files");
+  await visit(page, "Files & rollback");
   await page.getByLabel("File path").fill("LiveFeed");
   await button(page, "Search").click();
   await page.getByLabel("Project", { exact: true }).selectOption("example-app");
@@ -46,7 +46,7 @@ test("file history shows the diff and requires an available rollback preview", a
 
 test("gateway restart can be cancelled, then submitted once", async ({ page }) => {
   const requests = await mountConsole(page);
-  await visit(page, "Gateways");
+  await visit(page, "Services");
   const dialog = page.getByRole("dialog");
   const restart = button(page, "Restart worker-c.service");
   await restart.click();

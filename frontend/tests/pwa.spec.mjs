@@ -18,8 +18,8 @@ test("PWA manifest, icons, and offline page are packaged and valid", async ({ pa
   expect(manifest.contentType).toContain("application/manifest+json");
   expect(manifest.json.display).toBe("standalone");
   expect(manifest.json.start_url).toBe("/");
-  expect(manifest.json.background_color).toBe("#0f1513");
-  expect(manifest.json.theme_color).toBe("#0f1513");
+  expect(manifest.json.background_color).toBe("#101113");
+  expect(manifest.json.theme_color).toBe("#101113");
   expect(manifest.json.icons.some(i => i.purpose === "maskable" && i.sizes === "512x512")).toBe(true);
 
   for (const icon of manifest.json.icons) {

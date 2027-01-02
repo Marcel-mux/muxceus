@@ -17,12 +17,14 @@ All screenshots use simulated data (`192.0.2.18`, `workstation`, and synthetic m
 
 ## Features
 
-- **Crosshair overview:** 24h, 7d, and 30d reporting windows with interactive KPI cards, period-comparison area chart, logarithmic Agent activity heatmap, service health gauge, live CPU/RAM/storage telemetry, active projects, top models, and timeline feed.
-- **Modular read-only collectors:** Optional integrations for T3 Code, Antigravity, Codex, Hermes, 9Router, systemd unit states/journals, Tailscale peer status, fail2ban, and SSH journal logs. Missing external sources are skipped gracefully.
+- **Crosshair overview:** 24h, 7d, and 30d reporting windows with interactive KPI cards, period-comparison area chart, logarithmic Agent activity heatmap, Model activity ring, Gateway activity card, service health gauge, live CPU/RAM/storage telemetry, active projects, and timeline feed.
+- **Structured activity feed:** Role-clarified event labels, quick category/source/severity filters, persistent match buffer during live bursts, and run-specific model selection details.
+- **Modular read-only collectors:** Optional integrations for T3 Code, Antigravity (CLI and desktop), Codex, Hermes, 9Router, systemd unit states/journals, Tailscale peer status, fail2ban, and SSH journal logs with bounded reader pooling and columnar cache decoding. Missing external sources are skipped gracefully.
+- **Optional Ceus assistant:** Disabled by default (`MUXCEUS_CEUS_ENABLED=0`). When opted in, provides an owner-only floating chat panel, proactive alert inbox, and memory notes backed by an isolated non-root Unix-socket worker (`deploy/muxceus-ceus.service`) using zero tool permissions. See [docs/ceus-setup.md](docs/ceus-setup.md).
 - **File watcher & safe rollback:** Debounced `watchfiles` monitoring under `MUXCEUS_WATCH_ROOT` with gzip pre-change snapshots, unified diffs, git HEAD fallback, and safety backups before restoring or deleting.
 - **Guarded control plane:** Opt-in systemd restart allowlists, protected PID/process denylist, owner IP ban protection, confirmation modals, and immutable `control_audit` records.
 - **Optional Discord notifications:** Direct REST API delivery for debounced batches and critical security/control alerts, disabled until explicitly configured and enabled.
-- **Dark & light themes:** Signal Lime (`#B4FF55` on `#0C1110`) dark mode and `#347A16` on `#EEF2E9` light mode with frosted glass panels, short stagger/rolling-number animations, and full `prefers-reduced-motion` support. Custom SVG [logo](frontend/src/components/Brand.tsx), [favicon](frontend/public/favicon.svg), and bundled [welcome artwork](docs/crosshair/dashboard-art.md).
+- **Dark & light themes:** Graphite surfaces with selective Signal Lime (`#B4FF55`) accents in dark mode and sage/lime (`#347A16`) light mode, slim desktop scrollbars, short stagger/rolling-number animations, and full `prefers-reduced-motion` support. Custom SVG [logo](frontend/src/components/Brand.tsx), [favicon](frontend/public/favicon.svg), and bundled [welcome artwork](docs/crosshair/dashboard-art.md).
 
 ## Security
 
@@ -82,6 +84,9 @@ All instance-specific settings are configured via environment variables document
 | `MUXCEUS_DISCORD_BOT_TOKEN` | *(empty)* | Optional bot token (or use `MUXCEUS_DISCORD_TOKEN_ENV_FILES`) |
 | `MUXCEUS_DISCORD_GUILD_ID` | *(empty)* | Optional target Discord server snowflake ID |
 | `MUXCEUS_DISCORD_CHANNEL_NAME` | `muxceus` | Target Discord text channel name |
+| `MUXCEUS_CEUS_ENABLED` | `0` | Opt in to the optional owner-only Ceus assistant UI and chat |
+| `MUXCEUS_CEUS_OWNER` | `admin` | Username permitted to access `/api/ceus/*` |
+| `MUXCEUS_CEUS_SOCKET` | `/run/muxceus-ceus/ceus.sock` | Unix socket for the isolated Ceus worker |
 
 ## CLI Helpers
 

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
 import { useResource } from "../api";
+import { channelName } from "../components/eventPresentation";
 import { EventList } from "../components/EventList";
 import { PeriodControls, useTabIndicator } from "../components/TabIndicator";
 import { EmptyState, LoadState, PageHeader, fmtNum, fmtTime } from "../components/ui";
@@ -199,7 +200,7 @@ const agentColumns: readonly SortColumn<AgentRow>[] = [
 ];
 
 const gatewayColumns: readonly SortColumn<GatewayRow>[] = [
-  { key: "gateway", label: "Gateway", value: r => r.gateway },
+  { key: "gateway", label: "Gateway", value: r => channelName(r.gateway) },
   { key: "runs", label: "Events", numeric: true, value: r => r.runs },
   { key: "errors", label: "Alerts", numeric: true, value: r => r.errors },
   { key: "input_tokens", label: "Input", numeric: true, value: r => r.input_tokens },
@@ -211,7 +212,7 @@ const gatewayColumns: readonly SortColumn<GatewayRow>[] = [
 
 const modelColumns: readonly SortColumn<ModelRow>[] = [
   { key: "model", label: "Model", value: r => r.model },
-  { key: "gateway", label: "Gateway", value: r => r.gateway },
+  { key: "gateway", label: "Gateway", value: r => channelName(r.gateway) },
   { key: "calls", label: "Events", numeric: true, value: r => r.calls },
   { key: "input_tokens", label: "Input", numeric: true, value: r => r.input_tokens },
   { key: "cached_input_tokens", label: "Cached", numeric: true, value: r => r.cached_input_tokens },
@@ -241,6 +242,11 @@ function AgentTable({ rows }: { rows: AgentRow[] }) {
   );
 }
 
+function GatewayName({ id }: { id: string }) {
+  const name = channelName(id);
+  return name === id ? id : <div>{name}<small>{id}</small></div>;
+}
+
 function GatewayTable({ rows }: { rows: GatewayRow[] }) {
   const { sort, sorted, toggle, selectKey, toggleDir } = useTableSort(rows, gatewayColumns, "runs", "desc");
   return (
@@ -250,7 +256,7 @@ function GatewayTable({ rows }: { rows: GatewayRow[] }) {
         <thead><tr>{gatewayColumns.map(col => <SortTh key={col.key} col={col} sort={sort} onToggle={toggle} />)}</tr></thead>
         <tbody>{sorted.map(g => (
           <tr key={g.gateway}>
-            <td data-label="Gateway">{g.gateway}</td>
+            <td data-label="Gateway"><GatewayName id={g.gateway} /></td>
             <td className="num" data-label="Events">{fmtNum(g.runs)}</td>
             <td className="num" data-label="Alerts">{g.errors ? <span className="badge badge-amber">{fmtNum(g.errors)}</span> : "0"}</td>
             <UsageColumns row={g} />
@@ -271,7 +277,7 @@ function ModelTable({ rows }: { rows: ModelRow[] }) {
         <tbody>{sorted.map(m => (
           <tr key={[m.provider, m.model, m.gateway].join("/")}>
             <td data-label="Model"><div>{m.model}<small>{m.provider}</small></div></td>
-            <td data-label="Gateway">{m.gateway}</td>
+            <td data-label="Gateway"><GatewayName id={m.gateway} /></td>
             <td className="num" data-label="Events">{fmtNum(m.calls)}</td>
             <UsageColumns row={m} />
             <td data-label="Last used" className="muted">{fmtUsed(m.last_used)}</td>
@@ -327,7 +333,8 @@ function buildLeaderboard(data: Data, dimension: LeaderboardDimension): Leaderbo
     return (data.by_gateway ?? []).map(g => ({
       key: g.gateway,
       label: g.gateway,
-      meta: g.errors ? `${fmtNum(g.errors)} alert${g.errors === 1 ? "" : "s"}` : undefined,
+      meta: [channelName(g.gateway) !== g.gateway && channelName(g.gateway),
+        g.errors && `${fmtNum(g.errors)} alert${g.errors === 1 ? "" : "s"}`].filter(Boolean).join(" · "),
       events: g.runs,
       tokens: totalTokens(g),
       cost: g.cost_usd,
@@ -551,6 +558,9 @@ function LeaderboardCard({ data }: { data: Data }) {
               {fmtNum(totalTok)} total tokens · {fmtNum(totalEvents)} events
               {hasAnyCost ? ` · $${totalCost.toFixed(2)} est.` : ""}
             </span>
+            <span>{dimension === "model" || dimension === "provider"
+              ? "Events count model usage records."
+              : "Events count logged updates, including run status changes."}</span>
             {entries.length > 10 && (
               <button type="button" className="btn btn-sm" onClick={() => setShowAll(prev => !prev)}>
                 {showAll ? "Show top 10" : `Show all (${entries.length})`}
@@ -580,7 +590,7 @@ export function AgentsModelsPage() {
         </section>
         {data.by_gateway && data.by_gateway.length > 0 && (
           <section className="card">
-            <div className="card-header"><h2>Gateway</h2><span className="muted">T3 Code reported as antigravity-t3 &amp; codex-t3</span></div>
+            <div className="card-header"><h2>Gateway</h2><span className="muted">Access channel used by each agent, such as T3 Code, CLI or Discord.</span></div>
             <GatewayTable rows={data.by_gateway} />
             {data.usage_meta?.codex_gateway_split === false && (
               <p className="resource-note">Codex token and cost totals are combined across codex-* gateways because T3 Code's scan cache is unavailable.</p>
@@ -592,8 +602,8 @@ export function AgentsModelsPage() {
           {data.by_model.length ? <ModelTable rows={data.by_model} /> : noActivity}
         </section>
         <section className="card">
-          <div className="card-header"><h2>Recent activity</h2></div>
-          <EventList events={data.recent_runs} models />
+          <div className="card-header"><h2>Recent activity</h2><span className="muted">A run can produce multiple updates.</span></div>
+          <EventList events={data.recent_runs} />
         </section>
       </>}
     </>

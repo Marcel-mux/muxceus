@@ -43,6 +43,11 @@ export async function mountConsole(page, { loggedIn = true, empty = false, root 
   const total = key => hourly.reduce((sum, item) => sum + item[key], 0);
   const models = empty ? [] : ["atlas-2.0", "example-model", "local-model"].map((model, i) =>
     ({ model, provider: "local", calls: 43 - i * 7, tokens: 8100, input_tokens: 7600, cached_input_tokens: 4200, output_tokens: 500, cost_usd: 1.23, gateway: "9router", last_used: ts }));
+  const gateways = empty ? [] : [
+    { gateway: "antigravity-t3", runs: 14, errors: 0, input_tokens: 9000, cached_input_tokens: 3200, output_tokens: 400, cost_usd: 1.2 },
+    { gateway: "codex-t3", runs: 12, errors: 1, input_tokens: 4200, cached_input_tokens: 18000, output_tokens: 310, cost_usd: 0.45 },
+    { gateway: "9router", runs: 43, errors: 0, input_tokens: 7600, cached_input_tokens: 4200, output_tokens: 500, cost_usd: 1.23 },
+  ];
   const modelShareSummary = {
     top: models.slice(0, 3).map(m => ({ model: m.model, provider: m.provider, calls: m.calls, tokens: m.tokens })),
     others: null,
@@ -70,7 +75,39 @@ export async function mountConsole(page, { loggedIn = true, empty = false, root 
       events: 0, agent_events: 0, file_changes: 0, alerts: 0, last_activity_ts: null, last_activity_ms: 0,
     },
   ];
+  const ceusState = {
+    conversation_id: null,
+    selected_model: "gemini-helium-xhigh",
+    last_compacted_at: null,
+    updated_at: ts,
+  };
+  const ceusModels = [
+    { id: "gemini-helium-xhigh", label: "Helium Extra", description: "Default high-reasoning model." },
+    { id: "gemini-4-hydrogen-xhigh", label: "Hydrogen Extra", description: "Alternative high-reasoning model." },
+  ];
+  const ceusMessages = [];
+  const ceusMemory = [];
+  const ceusAlerts = [];
+  const ceusBudget = () => ({
+    count: ceusMemory.length,
+    max_count: 40,
+    chars: ceusMemory.reduce((s, m) => s + m.content.length, 0),
+    max_chars: 4000,
+    max_item_chars: 400,
+  });
   const result = {
+    "ceus/status": {
+      enabled: true,
+      state: ceusState,
+      default_model: "gemini-helium-xhigh",
+      models: ceusModels,
+      worker: { available: true, state: "ready", reason: "", binary_present: true, busy: false, worker_alive: false, isolated_home: true, non_root: true },
+      unread_alerts: 0,
+      memory_budget: ceusBudget(),
+    },
+    "ceus/history": { state: ceusState, messages: ceusMessages },
+    "ceus/memory": { items: ceusMemory, budget: ceusBudget() },
+    "ceus/alerts": { alerts: ceusAlerts, unread_count: 0 },
     projects: {
       days: 0,
       summary: {
@@ -88,7 +125,7 @@ export async function mountConsole(page, { loggedIn = true, empty = false, root 
     overview: {
       days: 1, retention_days: 30, bucket_hours: 1,
       heatmap: heatmapFor(hourly, 6),
-      activity_series: hourly, previous_activity_series: previous, recent_events: events, top_models: models, model_share_summary: modelShareSummary, snapshots, discord, db_size_bytes: 31245000,
+      activity_series: hourly, previous_activity_series: previous, recent_events: events, top_models: models, model_share_summary: modelShareSummary, by_gateway: gateways, snapshots, discord, db_size_bytes: 31245000,
       period_totals: { events: total("total"), alerts: total("alerts"), files: total("files"), agent_events: total("agents"), input_tokens: empty ? 0 : 121061, cached_input_tokens: empty ? 0 : 48200, output_tokens: empty ? 0 : 5360, cost_usd: empty ? 0 : 3.45 },
       units_summary: { units, active: Math.max(0, units.length - 1), total: units.length },
       devices_summary: { online: empty ? 0 : 3, total: empty ? 0 : 4 },
@@ -102,11 +139,7 @@ export async function mountConsole(page, { loggedIn = true, empty = false, root 
     events: { events },
     "agents-models": {
       by_agent: empty ? [] : [{ agent: "codex", runs: 28, errors: 1, input_tokens: 30500, cached_input_tokens: 12000, output_tokens: 0, cost_usd: 0 }],
-      by_gateway: empty ? [] : [
-        { gateway: "antigravity-t3", runs: 14, errors: 0, input_tokens: 9000, cached_input_tokens: 3200, output_tokens: 400, cost_usd: 1.2 },
-        { gateway: "codex-t3", runs: 12, errors: 1, input_tokens: 4200, cached_input_tokens: 18000, output_tokens: 310, cost_usd: 0.45 },
-        { gateway: "9router", runs: 43, errors: 0, input_tokens: 7600, cached_input_tokens: 4200, output_tokens: 500, cost_usd: 1.23 },
-      ],
+      by_gateway: gateways,
       by_model: models,
       recent_runs: events,
     },
@@ -121,7 +154,13 @@ export async function mountConsole(page, { loggedIn = true, empty = false, root 
   };
   await page.addInitScript(() => {
     window.EventSource = class extends EventTarget {
-      constructor() { super(); window.testStream = this; setTimeout(() => this.dispatchEvent(new Event("ready")), 10); }
+      constructor(url) {
+        super();
+        this.url = url;
+        if (url === "/api/ceus/stream") window.ceusStream = this;
+        else window.testStream = this;
+        setTimeout(() => this.dispatchEvent(new Event("ready")), 10);
+      }
       close() {}
     };
   });
@@ -147,7 +186,7 @@ export async function mountConsole(page, { loggedIn = true, empty = false, root 
     if (custom) return route.fulfill(custom);
     if (key === "auth/login") loggedIn = true;
     if (["auth/logout", "auth/rotate-totp", "auth/change-password"].includes(key)) loggedIn = false;
-    if (key === "auth/me") return route.fulfill({ json: {...device, authenticated: loggedIn, username: "admin"} });
+    if (key === "auth/me") return route.fulfill({ json: {...device, authenticated: loggedIn, username: "admin", is_ceus_owner: loggedIn, ceus_enabled: true} });
     if (key === "agents-models") result[key].days = Number(url.searchParams.get("days"));
     if (key.endsWith("/rollback-preview")) {
       const id = Number(key.split("/")[1]);

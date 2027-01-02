@@ -62,11 +62,11 @@ test("keyboard navigation and dialog focus survive a route change", async ({ pag
   await page.keyboard.press("Escape");
   await expect(menu).toBeFocused();
   await menu.click();
-  await nav(page, "Gateways").click();
+  await nav(page, "Services").click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await expect(page.locator("h1")).toHaveText("Gateways");
+  await expect(page.locator("h1")).toHaveText("Services");
   await page.reload();
-  await expect(page.locator("h1")).toHaveText("Gateways");
+  await expect(page.locator("h1")).toHaveText("Services");
 });
 
 test("mobile menu slides in and out and returns keyboard focus", async ({ page }) => {
@@ -154,11 +154,15 @@ test("cards stagger, blur, and roll numbers while honoring reduced motion", asyn
 
 test("overview shortcuts open the corresponding reports and settings", async ({ page }) => {
   const requests = await mountConsole(page);
-  for (const [name, title] of [
-    ["Agent activity", "Agents & models"], ["View usage", "Agents & models"],
-    ["View all", "Gateways"], [/Discord ·/, "Settings"],
+  for (const [scope, name, title] of [
+    ["main", "Agent activity", "Agents & models"],
+    [".gateway-activity", "View all", "Agents & models"],
+    ["main", "View projects", "Projects"],
+    [".services-card", "View all", "Services"],
+    ["main", /Discord ·/, "Settings"],
   ]) {
-    await page.getByRole("main").getByRole("link", { name }).click();
+    const target = scope === "main" ? page.getByRole("main") : page.locator(scope);
+    await target.getByRole("link", { name }).click();
     await expect(page.locator("h1")).toHaveText(title);
     if (title === "Settings") {
       await page.getByText("Connection details").click();
@@ -195,7 +199,7 @@ test("overview metrics, recovery from errors and expiry", async ({ page }) => {
   const levels = () => matrix.locator("i").evaluateAll(cells => cells.map(cell => cell.dataset.level));
   const agentLevels = await levels();
   for (const [metric, first] of [["Agent events", 6], ["Alerts", 2], ["File changes", 7], ["Events", 31]]) {
-    await page.getByRole("button", { name: new RegExp("^" + metric) }).click();
+    await page.getByRole("group", { name: "Chart metric" }).getByRole("button", { name: new RegExp("^" + metric) }).click();
     const chart = page.getByRole("slider", { name: metric + " by hour" });
     await expect(chart).toHaveAttribute("max", "23");
     await chart.press("Home");
@@ -535,6 +539,110 @@ test("overview Model activity ring selects the top 3 models and Others by token 
   await expect(page.locator("h1")).toHaveText("Agents & models");
 });
 
+test("overview Model activity donut uses green and sage tones matching legend swatches in dark and light mode", async ({ page }) => {
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "overview") return;
+      return {
+        json: {
+          ...result.overview,
+          model_share_summary: {
+            top: [
+              { model: "gemini-4-helium", provider: "google", calls: 400, tokens: 96000000 },
+              { model: "gpt-6.3-astra", provider: "openai", calls: 600, tokens: 70000000 },
+              { model: "gpt-6.2-sol", provider: "openai", calls: 60, tokens: 12000000 },
+            ],
+            others: { count: 4, calls: 55, tokens: 22000000 },
+            total_tokens: 200000000,
+            total_calls: 1115,
+          },
+        },
+      };
+    },
+  });
+  const card = page.getByRole("region", { name: "Model activity" });
+  const ringSvg = card.locator(".model-ring svg");
+  await expect(ringSvg.locator(":scope > circle")).toHaveCount(0);
+  await expect(ringSvg.locator(":scope > path")).toHaveCount(0);
+  await expect(card.locator(".model-trace")).toHaveCount(0);
+
+  const readPalette = () => card.evaluate(el => ({
+    strokes: [...el.querySelectorAll(".model-segment")].map(n => getComputedStyle(n).stroke),
+    swatches: [...el.querySelectorAll(".model-key")].map(n => getComputedStyle(n).backgroundColor),
+    caps: [...el.querySelectorAll(".model-segment")].map(n => getComputedStyle(n).strokeLinecap),
+    widths: [...el.querySelectorAll(".model-segment")].map(n => getComputedStyle(n).strokeWidth),
+    filters: [...el.querySelectorAll(".model-segment")].map(n => getComputedStyle(n).filter),
+  }));
+
+  const dark = await readPalette();
+  expect(dark.strokes).toEqual(["rgb(180, 255, 85)", "rgb(200, 211, 203)", "rgb(134, 156, 143)", "rgb(90, 106, 98)"]);
+  expect(dark.swatches).toEqual(dark.strokes);
+  expect(new Set(dark.strokes).size).toBe(4);
+  expect(dark.caps).toEqual(["butt", "butt", "butt", "butt"]);
+  expect(dark.widths).toEqual(["20px", "20px", "20px", "20px"]);
+  expect(dark.filters).toEqual(["none", "none", "none", "none"]);
+
+  await card.locator(".model-share-item").nth(1).getByRole("button").click();
+  const darkReselected = await readPalette();
+  expect(darkReselected.strokes).toEqual(["rgb(200, 211, 203)", "rgb(180, 255, 85)", "rgb(134, 156, 143)", "rgb(90, 106, 98)"]);
+  expect(darkReselected.swatches).toEqual(darkReselected.strokes);
+
+  await page.getByRole("button", { name: "Switch to light mode" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  const light = await readPalette();
+  expect(light.strokes).toEqual(["rgb(134, 151, 139)", "rgb(52, 122, 22)", "rgb(97, 116, 105)", "rgb(62, 75, 68)"]);
+  expect(light.swatches).toEqual(light.strokes);
+  expect(new Set(light.strokes).size).toBe(4);
+});
+
+test("overview Model activity handles 100% single model and zero-token states cleanly", async ({ page }) => {
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "overview") return;
+      return {
+        json: {
+          ...result.overview,
+          model_share_summary: {
+            top: [{ model: "solo-model", provider: "local", calls: 12, tokens: 5000 }],
+            others: null,
+            total_tokens: 5000,
+            total_calls: 12,
+          },
+        },
+      };
+    },
+  });
+  const card = page.getByRole("region", { name: "Model activity" });
+  const segment = card.locator(".model-segment");
+  await expect(segment).toHaveCount(1);
+  await expect(segment).not.toHaveAttribute("stroke-dasharray");
+  await expect(segment).toHaveCSS("stroke", "rgb(180, 255, 85)");
+  await expect(card.locator(".model-focus b")).toHaveText("100%");
+  await expect(card.locator(".model-ring")).toContainText("1 model");
+
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "overview") return;
+      return {
+        json: {
+          ...result.overview,
+          model_share_summary: {
+            top: [{ model: "idle-model", provider: "local", calls: 0, tokens: 0 }],
+            others: null,
+            total_tokens: 0,
+            total_calls: 0,
+          },
+        },
+      };
+    },
+  });
+  await expect(card.locator(".model-arc")).toHaveCount(0);
+  await expect(card.locator(".model-ring svg > circle")).toHaveCount(1);
+  await expect(card.locator(".model-ring svg > circle")).toHaveAttribute("stroke-width", "20");
+  await expect(card.locator(".ring-total")).toHaveText("0");
+  await expect(card.locator(".model-focus")).toContainText("No tokens");
+});
+
 test.describe("mobile model activity", () => {
   test.use({ hasTouch: true, viewport: { width: 320, height: 780 } });
   test("a tap selects an arc and tiny shares remain selectable in the list", async ({ page }) => {
@@ -670,4 +778,296 @@ test("switching period keeps cards mounted and preserves Agents & models control
   await expect(board).toBeVisible();
   await expect(board).toContainText("Share of events · last 30 days");
   await expect(board.getByRole("group", { name: "Leaderboard grouping" }).getByRole("button", { name: "Provider" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("feed separates agent, channel, model selection and inferred file attribution", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 870 });
+  const requests = await mountConsole(page, {
+    override: ({ key, url, result }) => {
+      if (key !== "events") return;
+      const events = result.events.events;
+      Object.assign(events[0], { source: "t3code", action: "run_completed", agent: "codex", gateway: "codex-t3",
+        provider: "codex_instance_id", model: null, selected_model: "sample-selected",
+        details_json: JSON.stringify({ title: "Update the feed" }) });
+      Object.assign(events[2], { gateway: "9router", provider: "nous" });
+      Object.assign(events[4], { agent: "antigravity" });
+      return { json: { events: url.searchParams.get("category") === "agent_model" ? events.slice(0, 3) : events } };
+    },
+  });
+  await page.getByRole("link", { name: "Open live feed" }).click();
+  const rows = page.locator(".event-row");
+  await expect(rows.first()).toContainText("Update the feed");
+  await expect(rows.first()).toContainText("Agent Codex");
+  await expect(rows.first()).toContainText("Gateway T3 Code");
+  await expect(rows.first()).toContainText("Selected model sample-selected");
+  await expect(rows.first()).not.toContainText("codex_instance_id");
+  await expect(rows.nth(2)).toContainText("Agent Not recorded");
+  await expect(rows.nth(2)).toContainText("Provider nous");
+  await expect(rows.last()).toContainText("Possible agent Antigravity");
+  await rows.first().click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("codex-t3");
+  await expect(dialog).toContainText("T3 instance");
+  await expect(dialog.locator("pre")).toBeHidden();
+  await dialog.getByText("Raw event data").click();
+  await expect(dialog.locator("pre")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByLabel("Source", {exact:true})).toBeHidden();
+  await button(page, "Filters").click();
+  await expect(page.getByLabel("Source", {exact:true})).toBeVisible();
+  await button(page, "Agents & models only").click();
+  await expect(rows).toHaveCount(3);
+  expect(requests.filter(r => r.key === "events").at(-1).url.searchParams.get("category")).toBe("agent_model");
+  await page.evaluate(() => {
+    const sample = { ts_ms: Date.now() + 1, ts: new Date().toISOString(), severity: "info", summary: "sample" };
+    for (const event of [
+      { id: 100, category: "file", source: "fs-watcher", action: "modify" },
+      { id: 101, category: "agent", source: "t3code", action: "run_running", agent: "antigravity",
+        gateway: "antigravity-t3", details: { title: "Live run", selected_model: "second-model" } },
+    ]) window.testStream.onmessage({ data: JSON.stringify({ ...sample, ...event }) });
+  });
+  await expect(rows).toHaveCount(4);
+  await expect(rows.first()).toContainText("Live run");
+  await expect(rows.first()).toContainText("Selected model second-model");
+  await page.evaluate(() => {
+    for (let id = 102; id < 230; id++) window.testStream.onmessage({ data: JSON.stringify({
+      id, ts_ms: Date.now(), ts: new Date().toISOString(), source: "fs-watcher",
+      category: "file", severity: "info", action: "modify", summary: "unrelated change",
+    }) });
+  });
+  await expect(rows.first()).toContainText("Live run");
+});
+
+test("overview Gateway activity ranks top 6 of all gateways, switches metrics and preserves top donut", async ({ page }) => {
+  const gateways = [
+    { gateway: "antigravity-t3", runs: 15, errors: 0, input_tokens: 50000, cached_input_tokens: 40000, output_tokens: 10000, cost_usd: 0.0024 },
+    { gateway: "codex-t3", runs: 10, errors: 0, input_tokens: 20000, cached_input_tokens: 15000, output_tokens: 5000, cost_usd: 0.00004 },
+    { gateway: "codex-cli", runs: 25, errors: 0, input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 2000, cost_usd: 1.5 },
+    { gateway: "codex-gateway", runs: 25, errors: 0, input_tokens: 8000, cached_input_tokens: 6000, output_tokens: 1000, cost_usd: 0.9 },
+    { gateway: "agy-gateway", runs: 8, errors: 0, input_tokens: 6000, cached_input_tokens: 3000, output_tokens: 1000, cost_usd: 0.4 },
+    { gateway: "hermes-cron", runs: 5, errors: 0, input_tokens: 4000, cached_input_tokens: 3000, output_tokens: 1000, cost_usd: 0.2 },
+    { gateway: "custom-edge-gw", runs: 40, errors: 0, input_tokens: 3000, cached_input_tokens: 1000, output_tokens: 1000, cost_usd: 0.05 },
+    { gateway: "second-tail-gw", runs: 2, errors: 0, input_tokens: 1500, cached_input_tokens: 500, output_tokens: 0, cost_usd: 0.01 },
+  ];
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key === "overview") return { json: { ...result.overview, by_gateway: gateways } };
+    },
+  });
+
+  // Top donut stays intact; no duplicate lower Model activity region or totals footer.
+  await expect(page.getByRole("region", { name: "Model activity" })).toHaveCount(1);
+  await expect(page.locator(".reports .model-activity")).toHaveCount(0);
+  const card = page.getByRole("region", { name: "Gateway activity" });
+  await expect(card).toBeVisible();
+  await expect(card.locator(".resource-note")).toHaveCount(0);
+  await expect(card).toContainText("Top 6 of 8 · share of tokens");
+
+  const tabs = card.getByRole("group", { name: "Gateway metric" });
+  await expect(tabs.getByRole("button", { name: "Tokens" })).toHaveAttribute("aria-pressed", "true");
+
+  const rows = card.locator(".gateway-row");
+  await expect(rows).toHaveCount(6);
+  // Sum across ALL 8 gateways = 100k+40k+20k+15k+10k+8k+5k+2k = 200,000.
+  await expect(rows.nth(0).locator(".gateway-row-name")).toHaveText("Antigravity T3");
+  await expect(rows.nth(1).locator(".gateway-row-name")).toHaveText("Codex T3");
+  await expect(rows.nth(2).locator(".gateway-row-name")).toHaveText("Codex CLI");
+  await expect(rows.nth(3).locator(".gateway-row-name")).toHaveText("Codex Discord");
+  await expect(rows.nth(4).locator(".gateway-row-name")).toHaveText("Antigravity Discord");
+  await expect(rows.nth(5).locator(".gateway-row-name")).toHaveText("Hermes Cron");
+
+  // Only selected compact value shown visually at right; exact value + share accessible.
+  await expect(rows.nth(0).locator(".gateway-row-val")).toHaveCount(1);
+  await expect(rows.nth(0).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("100K");
+  await expect(rows.nth(0).locator(".gateway-row-val .sr-only")).toHaveText("100,000 tokens · 50% share");
+  const widthOf = async idx => parseFloat(await rows.nth(idx).locator(".gateway-track span").evaluate(el => el.style.width));
+  expect(await widthOf(0)).toBeCloseTo(50, 2); // 100,000 / 200,000, NOT 100% relative to first!
+  expect(await widthOf(1)).toBeCloseTo(20, 2); // 40,000 / 200,000
+
+  // Switch to Events: total across all 8 = 130; raw unknown gateway rises to #1; ties stay stable.
+  await tabs.getByRole("button", { name: "Events" }).click();
+  await expect(rows.nth(0).locator(".gateway-row-name")).toHaveText("custom-edge-gw");
+  await expect(rows.nth(0).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("40");
+  await expect(rows.nth(0).locator(".gateway-row-val .sr-only")).toContainText("40 events · 31% share");
+  expect(await widthOf(0)).toBeCloseTo((100 * 40) / 130, 2);
+  await expect(rows.nth(1).locator(".gateway-row-name")).toHaveText("Codex CLI");
+  await expect(rows.nth(2).locator(".gateway-row-name")).toHaveText("Codex Discord");
+
+  // Switch to Cost: total across all 8 = 3.06244; small USD costs format cleanly.
+  await tabs.getByRole("button", { name: "Cost" }).click();
+  await expect(rows.nth(0).locator(".gateway-row-name")).toHaveText("Codex CLI");
+  await expect(rows.nth(0).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("$1.50");
+  expect(await widthOf(0)).toBeCloseTo((100 * 1.5) / 3.06244, 2);
+  const tailNames = await rows.locator(".gateway-row-name").allInnerTexts();
+  expect(tailNames).not.toContain("Codex T3"); // 0.00004 excluded from top 6
+
+  // Put tiny and small costs into top 6 to verify precision formatting.
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key === "overview") return { json: { ...result.overview, by_gateway: gateways.slice(0, 3) } };
+    },
+  });
+  const cardSmall = page.getByRole("region", { name: "Gateway activity" });
+  await cardSmall.getByRole("group", { name: "Gateway metric" }).getByRole("button", { name: "Cost" }).click();
+  const smallRows = cardSmall.locator(".gateway-row");
+  await expect(smallRows.nth(1).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("$0.0024");
+  await expect(smallRows.nth(1).locator(".gateway-row-val .sr-only")).toContainText("$0.0024");
+  await expect(smallRows.nth(2).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("<$0.0001");
+  await expect(smallRows.nth(2).locator(".gateway-row-val .sr-only")).toContainText("$0.00004");
+});
+
+test("overview Gateway activity distinguishes null unavailable from zero and empty states", async ({ page }) => {
+  // All-empty
+  await mountConsole(page, { empty: true });
+  const card = page.getByRole("region", { name: "Gateway activity" });
+  await expect(card).toContainText("No gateway activity in the last 24 hours");
+  await expect(card.locator(".gateway-row")).toHaveCount(0);
+
+  // Mixed: positive, zero, and null unavailable
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "overview") return;
+      return {
+        json: {
+          ...result.overview,
+          by_gateway: [
+            { gateway: "codex-t3", runs: 5, errors: 0, input_tokens: null, cached_input_tokens: null, output_tokens: null, cost_usd: null },
+            { gateway: "antigravity-t3", runs: 2, errors: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0 },
+            { gateway: "9router", runs: 1, errors: 0, input_tokens: 1000, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0.5 },
+          ],
+        },
+      };
+    },
+  });
+  const rows = card.locator(".gateway-row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0).locator(".gateway-row-name")).toHaveText("9Router");
+  await expect(rows.nth(1).locator(".gateway-row-name")).toHaveText("Antigravity T3");
+  await expect(rows.nth(1).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("0");
+  await expect(rows.nth(2).locator(".gateway-row-name")).toHaveText("Codex T3");
+  await expect(rows.nth(2).locator(".gateway-row-val")).toHaveText("Unavailable");
+  await expect(rows.nth(2).locator(".gateway-track span")).toHaveCount(0);
+
+  await card.getByRole("group", { name: "Gateway metric" }).getByRole("button", { name: "Cost" }).click();
+  await expect(rows.nth(1).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("$0.00");
+  await expect(rows.nth(2).locator(".gateway-row-val")).toHaveText("Unavailable");
+
+  // All-unavailable for tokens/cost, real counts for events
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "overview") return;
+      return {
+        json: {
+          ...result.overview,
+          by_gateway: [
+            { gateway: "codex-t3", runs: 7, errors: 0, input_tokens: null, cached_input_tokens: null, output_tokens: null, cost_usd: null },
+            { gateway: "codex-cli", runs: 3, errors: 0, input_tokens: null, cached_input_tokens: null, output_tokens: null, cost_usd: null },
+          ],
+        },
+      };
+    },
+  });
+  await expect(card).toContainText("Tokens unavailable");
+  await expect(rows.nth(0).locator(".gateway-row-val")).toHaveText("Unavailable");
+  await card.getByRole("group", { name: "Gateway metric" }).getByRole("button", { name: "Events" }).click();
+  await expect(rows.nth(0).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("7");
+  await expect(rows.nth(1).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("3");
+
+  // All-zero
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "overview") return;
+      return {
+        json: {
+          ...result.overview,
+          by_gateway: [
+            { gateway: "codex-t3", runs: 0, errors: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0 },
+          ],
+        },
+      };
+    },
+  });
+  await expect(card).toContainText("No tokens recorded");
+  await expect(rows.nth(0).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("0");
+});
+
+test("overview Gateway activity keeps selected metric across 15s refresh and period switches", async ({ page }) => {
+  await page.clock.install();
+  let tick = 0;
+  await mountConsole(page, {
+    override: ({ key, url, result }) => {
+      if (key !== "overview") return;
+      const days = Number(url.searchParams.get("days"));
+      const scale = days === 7 ? 7 : days === 30 ? 30 : 1;
+      const bonus = tick++;
+      return {
+        json: {
+          ...result.overview,
+          days,
+          by_gateway: [
+            { gateway: "codex-t3", runs: 10 * scale, errors: 0, input_tokens: 5000 * scale, cached_input_tokens: 0, output_tokens: 0, cost_usd: (1.25 + bonus) * scale },
+            { gateway: "antigravity-t3", runs: 5 * scale, errors: 0, input_tokens: 2000 * scale, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0.5 * scale },
+          ],
+        },
+      };
+    },
+  });
+  const card = page.getByRole("region", { name: "Gateway activity" });
+  const costBtn = card.getByRole("group", { name: "Gateway metric" }).getByRole("button", { name: "Cost" });
+  await costBtn.click();
+  await expect(costBtn).toHaveAttribute("aria-pressed", "true");
+  await expect(card.locator(".gateway-row").nth(0).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("$1.25");
+
+  // Advance 15s for automatic poll; Cost stays active and value updates.
+  await page.clock.runFor(15500);
+  await expect(costBtn).toHaveAttribute("aria-pressed", "true");
+  await expect(card.locator(".gateway-row").nth(0).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("$2.25");
+
+  // Switch Overview period 7d and 30d; Cost stays active.
+  await page.getByRole("group", { name: "Reporting period" }).getByRole("button", { name: "7d" }).click();
+  await expect(costBtn).toHaveAttribute("aria-pressed", "true");
+  await expect(card.locator(".gateway-row").nth(0).locator(".gateway-row-val [aria-hidden='true']")).toHaveText("$22.75");
+});
+
+test("overview Gateway activity handles long unknown names, themes, motion, and 320px layout", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const longId = "averylongcustomgatewayidentifierwithoutanyspaces0123456789abcdef";
+  await mountConsole(page, {
+    override: ({ key, result }) => {
+      if (key !== "overview") return;
+      return {
+        json: {
+          ...result.overview,
+          by_gateway: [
+            { gateway: longId, runs: 22, errors: 0, input_tokens: 18500, cached_input_tokens: 1500, output_tokens: 0, cost_usd: 2.1 },
+            { gateway: "codex-cli", runs: 8, errors: 0, input_tokens: 5000, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0.4 },
+          ],
+        },
+      };
+    },
+  });
+  const card = page.getByRole("region", { name: "Gateway activity" });
+  const firstRow = card.locator(".gateway-row").nth(0);
+  await expect(firstRow.locator(".gateway-row-name")).toHaveText(longId);
+  await expect(firstRow.locator(".gateway-row-val [aria-hidden='true']")).toHaveText("20K");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  // Dark and light mode accent colors on leading bar.
+  await expect(firstRow.locator(".gateway-track span")).toHaveCSS("background-color", "rgb(180, 255, 85)");
+  await button(page, "Menu").click();
+  await page.getByRole("dialog").getByRole("button", { name: "Switch to light mode" }).click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(firstRow.locator(".gateway-track span")).toHaveCSS("background-color", "rgb(52, 122, 22)");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  // Row stagger and reduced motion.
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.reload();
+  await expect(card.locator(".gateway-row")).toHaveCount(2);
+  const delays = await card.locator(".gateway-row").evaluateAll(els => els.map(el => getComputedStyle(el).animationDelay));
+  expect(delays).toEqual(["0s", "0.035s"]);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const reduced = await card.locator(".gateway-row").evaluateAll(els => els.flatMap(el => el.getAnimations().map(a => a.effect.getComputedTiming().endTime)));
+  expect(reduced).toEqual([]);
 });

@@ -37,7 +37,9 @@ function Axis({ top }: { top: number }) {
 }
 
 // Keep the tangent at each sample within both adjacent slopes. Peaks and zeroes stay exact.
-function Area({ values, top, name }: { values: number[]; top: number; name: string }) {
+function Area({ values, top, name, fillOpacity = 0.18 }: {
+  values: number[]; top: number; name: string; fillOpacity?: number;
+}) {
   const id = useId();
   const step = 600 / (values.length - 1);
   const y = values.map(n => 200 * (1 - n / top));
@@ -69,8 +71,8 @@ function Area({ values, top, name }: { values: number[]; top: number; name: stri
   }
   return <g className={name}>
     <defs><linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
-      <stop stopColor="currentColor" stopOpacity=".48" />
-      <stop offset="1" stopColor="currentColor" stopOpacity=".015" />
+      <stop stopColor="currentColor" stopOpacity={fillOpacity} />
+      <stop offset="1" stopColor="currentColor" stopOpacity="0" />
     </linearGradient></defs>
     <path fill={`url(#${id})`} d={line + " L600,200 H0 Z"} />
     <path fill="none" stroke="currentColor" strokeWidth="2.2" vectorEffect="non-scaling-stroke" d={line} />
@@ -228,7 +230,7 @@ export function ActivityChart({ buckets, previous, days, bucketHours, metric, la
       <div className="plot area-plot">
         <Axis top={top} />
         <svg viewBox="0 0 600 200" preserveAspectRatio="none" aria-hidden="true">
-          {prior.length > 0 && <Area values={prior} top={top} name="previous-area" />}
+          {prior.length > 0 && <Area values={prior} top={top} name="previous-area" fillOpacity={0.09} />}
           <Area values={current} top={top} name="current-area" />
         </svg>
         {samples.map(({ start }, i) => i % tickStep === 0 &&

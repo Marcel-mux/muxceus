@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import time
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,9 @@ from backend.snapshots import (
 log = logging.getLogger("muxceus.collectors.fs_watcher")
 
 _MAX_BASELINE_FILES = 3500
-_MAX_BASELINE_TOTAL_BYTES = 35 * 1024 * 1024  # 35 MB RAM cap
+_MAX_BASELINE_TOTAL_BYTES = 35 * 1024 * 1024  # 35 MiB logical baseline cap
+_RAW_TAG = b"R"
+_ZLIB_TAG = b"Z"
 
 _AGENT_PROC_HINTS = (
     ("codex", "codex"),
@@ -49,35 +52,62 @@ class _BaselineCache:
     def __init__(self, max_files: int = _MAX_BASELINE_FILES, max_bytes: int = _MAX_BASELINE_TOTAL_BYTES):
         self.max_files = max_files
         self.max_bytes = max_bytes
-        self._items: OrderedDict[str, bytes] = OrderedDict()
-        self._total = 0
+        self._items: OrderedDict[str, tuple[bytes, int]] = OrderedDict()
+        self._total = 0  # Logical uncompressed byte count for exact eviction parity.
+        self._stored_total = 0  # Encoded (compressed or tagged raw) byte count.
+
+    @property
+    def stored_bytes(self) -> int:
+        return self._stored_total
+
+    @staticmethod
+    def _encode(data: bytes) -> bytes:
+        if len(data) >= 64:
+            comp = zlib.compress(data, level=1)
+            if len(comp) < len(data):
+                return _ZLIB_TAG + comp
+        return _RAW_TAG + data
+
+    @staticmethod
+    def _decode(stored: bytes) -> bytes:
+        if stored[:1] == _ZLIB_TAG:
+            return zlib.decompress(stored[1:])
+        return stored[1:]
 
     def get(self, path: str) -> bytes | None:
         val = self._items.get(path)
         if val is not None:
             self._items.move_to_end(path)
-        return val
+            return self._decode(val[0])
+        return None
 
     def set(self, path: str, data: bytes) -> None:
+        raw_len = len(data)
         old = self._items.pop(path, None)
         if old is not None:
-            self._total -= len(old)
-        while (len(self._items) >= self.max_files or self._total + len(data) > self.max_bytes) and self._items:
+            self._stored_total -= len(old[0])
+            self._total -= old[1]
+        while (len(self._items) >= self.max_files or self._total + raw_len > self.max_bytes) and self._items:
             _, evicted = self._items.popitem(last=False)
-            self._total -= len(evicted)
-        if len(data) <= self.max_bytes:
-            self._items[path] = data
-            self._total += len(data)
+            self._stored_total -= len(evicted[0])
+            self._total -= evicted[1]
+        if raw_len <= self.max_bytes:
+            encoded = self._encode(data)
+            self._items[path] = (encoded, raw_len)
+            self._total += raw_len
+            self._stored_total += len(encoded)
 
     def remove(self, path: str) -> bytes | None:
         old = self._items.pop(path, None)
         if old is not None:
-            self._total -= len(old)
-        return old
+            self._stored_total -= len(old[0])
+            self._total -= old[1]
+            return self._decode(old[0])
+        return None
 
 
 def _attribute_change(db: Database, file_path: str, project: str) -> tuple[str, str | None, str]:
-    """Return (actor, agent, confidence) using exact path match -> active run/proc cwd -> unknown."""
+    """A command line, working directory or recent run is only indirect evidence of a writer."""
     # 1. Check active /proc agent processes
     try:
         for entry in os.scandir("/proc"):
@@ -99,7 +129,7 @@ def _attribute_change(db: Database, file_path: str, project: str) -> tuple[str, 
                 if not matched_agent:
                     continue
                 if file_path in cmd:
-                    return f"{matched_agent} (pid:{pid})", matched_agent, "exact"
+                    return f"{matched_agent} (pid:{pid})", matched_agent, "inferred"
                 try:
                     cwd = os.readlink(f"/proc/{pid}/cwd")
                 except OSError:
@@ -121,6 +151,8 @@ def _attribute_change(db: Database, file_path: str, project: str) -> tuple[str, 
                 """
                 SELECT actor, agent FROM events
                 WHERE category = 'agent' AND ts_ms >= ? AND project = ?
+                  AND source != 't3code'
+                  AND COALESCE(status, '') NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
                 ORDER BY ts_ms DESC, id DESC LIMIT 1
                 """,
                 (cutoff, project),
@@ -143,7 +175,7 @@ def _attribute_change(db: Database, file_path: str, project: str) -> tuple[str, 
                     AND EXISTS (
                       SELECT 1 FROM events done
                       WHERE done.source = 't3code'
-                        AND done.status IN ('completed', 'failed', 'cancelled')
+                        AND done.status IN ('completed', 'failed', 'cancelled', 'interrupted')
                         AND json_valid(done.details_json)
                         AND json_extract(done.details_json, '$.run_id') = json_extract(e.details_json, '$.run_id')
                         AND done.ts_ms >= e.ts_ms

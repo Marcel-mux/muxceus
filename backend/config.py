@@ -82,6 +82,11 @@ PUBLIC_ORIGIN = os.environ.get("MUXCEUS_ORIGIN", "").strip().rstrip("/")
 TRUST_PROXY_HEADERS = os.environ.get("MUXCEUS_TRUST_PROXY", "1").strip().lower() not in ("0", "false", "no")
 TRUSTED_PROXY_IPS = frozenset({"127.0.0.1", "::1", *_env_ip_list("MUXCEUS_TRUSTED_PROXIES")})
 
+# Optional private read-only assistant (disabled by default; opt in via MUXCEUS_CEUS_ENABLED=1).
+CEUS_ENABLED = os.environ.get("MUXCEUS_CEUS_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+CEUS_OWNER_USERNAME = os.environ.get("MUXCEUS_CEUS_OWNER", "admin").strip() or "admin"
+CEUS_SOCKET_PATH = Path(os.environ.get("MUXCEUS_CEUS_SOCKET", "/run/muxceus-ceus/ceus.sock")).expanduser()
+
 WATCH_ROOT = Path(os.environ.get("MUXCEUS_WATCH_ROOT", str(HOME_DIR))).expanduser()
 WATCH_SEED_ROOTS = _env_paths("MUXCEUS_WATCH_SEED_ROOTS") or [WATCH_ROOT / "projects"]
 PROJECT_ROOTS = _env_paths("MUXCEUS_PROJECT_ROOTS")
@@ -165,6 +170,16 @@ DEFAULT_IGNORE_SUBSTRINGS = [
     f"{_HOME_STR}/.gemini/antigravity-cli/brain/",
     f"{_HOME_STR}/.gemini/antigravity-cli/cache/",
     f"{_HOME_STR}/.gemini/antigravity-cli/mcp/",
+    f"{_HOME_STR}/.gemini/antigravity/daemon/",
+    f"{_HOME_STR}/.gemini/antigravity/brain/",
+    f"{_HOME_STR}/.gemini/antigravity/cache/",
+    f"{_HOME_STR}/.gemini/antigravity/mcp/",
+    f"{_HOME_STR}/.gemini/antigravity/annotations/",
+    f"{_HOME_STR}/.gemini/antigravity/conversations/",
+    f"{_HOME_STR}/.gemini/antigravity/voice_chats/",
+    f"{_HOME_STR}/.gemini/antigravity/builtin/",
+    f"{_HOME_STR}/.gemini/antigravity/bin/",
+    f"{_HOME_STR}/.antigravity-hub-server/",
     f"{_HOME_STR}/.config/google-chrome-for-testing/Crash Reports/",
     f"{_HOME_STR}/.config/google-chrome-for-testing-headless/",
     f"{_HOME_STR}/.codex/cache/",
@@ -203,6 +218,8 @@ DEFAULT_IGNORE_EXACT = {
     f"{_HOME_STR}/.hermes/gateway_state.json",
     f"{_HOME_STR}/.hermes/channel_directory.json",
     f"{_HOME_STR}/.gemini/antigravity-cli/conversation_summaries.db",
+    f"{_HOME_STR}/.gemini/antigravity/conversation_summaries.db",
+    f"{_HOME_STR}/.gemini/antigravity/agyhub_summaries_proto.pb",
     f"{_HOME_STR}/.t3/userdata/secrets/environment-uptime.bin",
     f"{_HOME_STR}/.codex/logs_2.sqlite",
     f"{_HOME_STR}/.codex/state_5.sqlite",
@@ -238,6 +255,14 @@ EXTERNAL_SOURCES = {
     "antigravity_conversations_dir": _ext_path(
         "MUXCEUS_ANTIGRAVITY_CONVERSATIONS_DIR",
         HOME_DIR / ".gemini/antigravity-cli/conversations",
+    ),
+    "antigravity_desktop_summaries_db": _ext_path(
+        "MUXCEUS_ANTIGRAVITY_DESKTOP_SUMMARIES_DB",
+        HOME_DIR / ".gemini/antigravity/conversation_summaries.db",
+    ),
+    "antigravity_desktop_conversations_dir": _ext_path(
+        "MUXCEUS_ANTIGRAVITY_DESKTOP_CONVERSATIONS_DIR",
+        HOME_DIR / ".gemini/antigravity/conversations",
     ),
     "router9_db": _ext_path("MUXCEUS_ROUTER9_DB", HOME_DIR / ".9router/db/data.sqlite"),
     "hermes_db": _ext_path("MUXCEUS_HERMES_DB", HOME_DIR / ".hermes/state.db"),

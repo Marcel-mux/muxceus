@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import io
 import json
 import logging
@@ -49,14 +50,19 @@ from backend.collectors.gateways import collect_gateways
 from backend.collectors.hermes import collect_hermes
 from backend.collectors.network import collect_network
 from backend.collectors.router9 import collect_router9
-from backend.collectors.t3code import collect_t3code
+from backend.collectors.t3code import collect_t3code, enrich_t3_runs
 from backend.collectors.usage_cache import (
     load_t3_codex_scan,
     load_t3_usage_summary,
     load_t3_antigravity,
     summarize_t3_usage,
 )
+from backend.ceus_service import CeusService
+from backend.ceus_store import validate_model
 from backend.config import (
+    CEUS_ENABLED,
+    CEUS_OWNER_USERNAME,
+    CEUS_SOCKET_PATH,
     DISCORD_CHANNEL_RE,
     DISCORD_SNOWFLAKE_RE,
     FRONTEND_DIST,
@@ -94,16 +100,52 @@ fs_watcher = RootFileWatcher(db, bus)
 rate_limiter = LoginRateLimiter()
 
 
-def _run_sync_collectors() -> dict[str, int]:
+def _build_ceus_service() -> CeusService:
+    return CeusService(
+        db,
+        bus,
+        socket_path_fn=lambda: CEUS_SOCKET_PATH,
+        enabled_fn=lambda: CEUS_ENABLED,
+        units_fn=list_restartable_units,
+        projects_fn=lambda days: list_projects_inventory(db, days=days),
+        agents_fn=lambda days: _compute_agents_models(days),
+        telemetry_fn=read_host_telemetry,
+        snapshot_stats_fn=lambda: get_snapshot_stats(db),
+        discord_status_fn=_ceus_discord_state,
+    )
+
+
+def _ceus_discord_state() -> dict[str, Any]:
+    """Safe nonsecret Discord metadata for Ceus host context (never reads bot tokens)."""
+    cfg = load_settings()
     return {
-        "network": collect_network(db, bus),
-        "t3code": collect_t3code(db, bus),
-        "antigravity": collect_antigravity(db, bus),
-        "9router": collect_router9(db, bus),
-        "hermes": collect_hermes(db, bus),
-        "codex": collect_codex(db, bus),
-        "gateways": collect_gateways(db, bus),
+        "enabled": bool(cfg.discord_enabled),
+        "channel_name": cfg.discord_channel_name,
+        "channel_configured": bool(db.get_discord_state("channel_id")),
     }
+
+
+ceus_service = _build_ceus_service()
+bus.add_listener(ceus_service.alerts.handle_event)
+
+
+def _run_sync_collectors() -> dict[str, int]:
+    collectors = {
+        "network": collect_network,
+        "t3code": collect_t3code,
+        "antigravity": collect_antigravity,
+        "9router": collect_router9,
+        "hermes": collect_hermes,
+        "codex": collect_codex,
+        "gateways": collect_gateways,
+    }
+    counts = {}
+    for name, collect in collectors.items():
+        try:
+            counts[name] = collect(db, bus)
+        except Exception:
+            log.exception("Collector %s failed", name)
+    return counts
 
 
 async def _collector_loop() -> None:
@@ -133,8 +175,14 @@ async def _collector_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    bus.bind_loop(asyncio.get_running_loop())
+    loop = asyncio.get_running_loop()
+    bus.bind_loop(loop)
+    ceus_service.alerts.bind_loop(loop)
     ensure_bootstrap_admin(db)
+    try:
+        await asyncio.to_thread(ceus_service.alerts.sync_recent_alerts, 24)
+    except Exception:
+        log.exception("Initial Ceus alert sync failed")
     tasks = [
         asyncio.create_task(_collector_loop(), name="collectors"),
         asyncio.create_task(sample_cpu(), name="host-cpu"),
@@ -222,6 +270,10 @@ async def security_and_ip_middleware(request: Request, call_next):
             return JSONResponse({"detail": "Missing X-Requested-With header"}, status_code=403)
 
     response = await call_next(request)
+    if path == "/api/ceus" or path.startswith("/api/ceus/"):
+        if "no-store" not in response.headers.get("Cache-Control", "").lower():
+            response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Pragma", "no-cache")
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -238,6 +290,18 @@ def require_auth(request: Request) -> dict[str, Any]:
     sess = get_session(db, token)
     if not sess:
         raise HTTPException(status_code=401, detail="Authentication required")
+    return sess
+
+
+def _is_ceus_owner(username: str | None) -> bool:
+    if not username:
+        return False
+    return hmac.compare_digest(str(username), str(CEUS_OWNER_USERNAME))
+
+
+def require_ceus_owner(sess: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+    if not _is_ceus_owner(sess.get("username")):
+        raise HTTPException(status_code=403, detail="Ceus is restricted to the configured owner account")
     return sess
 
 
@@ -318,6 +382,8 @@ def auth_me(request: Request):
     return {
         "authenticated": True,
         "username": sess["username"],
+        "is_ceus_owner": _is_ceus_owner(sess["username"]),
+        "ceus_enabled": bool(CEUS_ENABLED),
         **base,
     }
 
@@ -486,6 +552,12 @@ _USAGE_COLUMNS = """
 """
 
 
+# Sensitive file changes are also security alerts. Count each event once in each applicable view.
+_FILE_ACTIVITY = "(category = 'file' OR (source = 'fs-watcher' AND category = 'security' AND file_path IS NOT NULL))"
+# Ceus runs in an isolated non-root HOME, so its usage is never included in root CLI/T3 scans.
+_INDEPENDENT_CEUS_SQL = "(COALESCE(gateway, '') = 'ceus' OR COALESCE(source, '') = 'ceus')"
+
+
 def _legacy_baselines(conn: sqlite3.Connection, source: str, action: str, id_path: str, start_ms: int):
     # Imports without collector keys cannot use an index by session. Bound the lookback per source.
     latest = {}
@@ -572,6 +644,123 @@ def _t3_usage(
     return None
 
 
+def _relabel_codex_gateway(
+    gw: str,
+    ag_name: str,
+    tid: str | None,
+    orig: str | None,
+    cx_discord_ids: set[str],
+) -> str:
+    if ag_name != "codex" or gw not in ("codex", "codex-cli", "codex-gateway", "codex-mobile", "codex-t3"):
+        return gw
+    linked = bool(tid and tid in cx_discord_ids)
+    if orig:
+        _, inferred = classify_codex_origin(None, orig, discord_linked=linked)
+        if inferred != "codex":
+            return inferred
+    if gw in ("codex", "codex-cli") and linked:
+        return "codex-gateway"
+    return gw
+
+
+def _query_gateway_map(
+    conn: sqlite3.Connection,
+    window: tuple[int, int],
+    ag_ids: set[str],
+    ag_remote_kinds: dict[str, str],
+    cx_discord_ids: set[str],
+    t3: dict[str, Any] | None,
+    covered_set: set[str],
+) -> dict[str, dict[str, Any]]:
+    by_gateway_map: dict[str, dict[str, Any]] = {}
+    for row in conn.execute(
+        """
+        SELECT COALESCE(NULLIF(gateway, ''), source) AS gateway, COALESCE(agent, '') AS agent,
+               CASE WHEN source = 'antigravity' AND json_valid(details_json)
+                    THEN json_extract(details_json, '$.conversation_id') END AS ag_cid,
+               CASE WHEN source = 'codex' AND json_valid(details_json)
+                    THEN json_extract(details_json, '$.thread_id') END AS cx_tid,
+               CASE WHEN source = 'codex' AND json_valid(details_json)
+                    THEN json_extract(details_json, '$.originator') END AS cx_orig,
+               COUNT(*) AS runs, SUM(CASE WHEN severity IN ('warning', 'critical') THEN 1 ELSE 0 END) AS errors,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+        FROM events WHERE ts_ms >= ? AND ts_ms < ? AND category IN ('agent', 'model')
+        GROUP BY COALESCE(NULLIF(gateway, ''), source), COALESCE(agent, ''), ag_cid, cx_tid, cx_orig
+        """,
+        window,
+    ):
+        gw = str(row["gateway"])
+        ag_name = str(row["agent"])
+        if ag_name == "antigravity" and gw in ("antigravity", "antigravity-cli", "agy-gateway", "antigravity-remote", "antigravity-mobile"):
+            if t3 and "antigravity" in covered_set and "antigravity" not in t3["rolling_agents"]:
+                # Daily summaries cannot distinguish local conversations.
+                gw = "antigravity"
+            elif row["ag_cid"] and gw != "agy-gateway":
+                gw = classify_antigravity_gateway(row["ag_cid"], ag_ids, ag_remote_kinds.get(row["ag_cid"]))
+        if ag_name == "codex":
+            gw = _relabel_codex_gateway(gw, ag_name, row["cx_tid"], row["cx_orig"], cx_discord_ids)
+        if gw == "t3code":
+            gw = "antigravity-t3" if ag_name == "antigravity" else ("codex-t3" if ag_name == "codex" else "t3code")
+        slot = by_gateway_map.setdefault(gw, {
+            "gateway": gw,
+            "runs": 0,
+            "errors": 0,
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+        })
+        slot["runs"] += int(row["runs"] or 0)
+        slot["errors"] += int(row["errors"] or 0)
+        slot["input_tokens"] += int(row["input_tokens"] or 0)
+        slot["cached_input_tokens"] += int(row["cached_input_tokens"] or 0)
+        slot["output_tokens"] += int(row["output_tokens"] or 0)
+        slot["cost_usd"] += float(row["cost_usd"] or 0.0)
+    return by_gateway_map
+
+
+def _finalize_gateway_usage(
+    by_gateway_map: dict[str, dict[str, Any]],
+    t3: dict[str, Any] | None,
+    covered_set: set[str],
+) -> tuple[list[dict[str, Any]], bool]:
+    t3_gateways = dict(t3["by_gateway"]) if t3 else {}
+    codex_split = bool(t3 and "codex" in t3["rolling_agents"])
+
+    for gw_name, stats in t3_gateways.items():
+        slot = by_gateway_map.setdefault(gw_name, {"gateway": gw_name, "runs": 0, "errors": 0})
+        slot["input_tokens"] = stats["input_tokens"]
+        slot["cached_input_tokens"] = stats["cached_input_tokens"]
+        slot["output_tokens"] = stats["output_tokens"]
+        slot["cost_usd"] = stats["cost_usd"]
+    if t3:
+        for gw_name, slot in by_gateway_map.items():
+            if "codex" in covered_set and not codex_split and (gw_name == "codex" or gw_name.startswith("codex-")):
+                slot["input_tokens"] = None
+                slot["cached_input_tokens"] = None
+                slot["output_tokens"] = None
+                slot["cost_usd"] = None
+            elif "codex" in covered_set and codex_split and (gw_name == "codex" or gw_name.startswith("codex-")) and gw_name not in t3_gateways:
+                slot["input_tokens"] = 0
+                slot["cached_input_tokens"] = 0
+                slot["output_tokens"] = 0
+                slot["cost_usd"] = 0.0
+            elif "antigravity" in covered_set and gw_name in ("antigravity", "antigravity-t3", "antigravity-cli", "agy-gateway", "antigravity-desktop", "antigravity-remote", "antigravity-mobile") and gw_name not in t3_gateways:
+                slot["input_tokens"] = 0
+                slot["cached_input_tokens"] = 0
+                slot["output_tokens"] = 0
+                slot["cost_usd"] = 0.0
+    by_gateway = sorted(
+        by_gateway_map.values(),
+        key=lambda r: (r["runs"], (r["input_tokens"] or 0) + (r["cached_input_tokens"] or 0) + (r["output_tokens"] or 0)),
+        reverse=True,
+    )
+    return by_gateway, codex_split
+
+
 @app.get("/api/overview")
 def api_overview(
     sess: dict[str, Any] = Depends(require_auth),
@@ -587,11 +776,13 @@ def api_overview(
     window = (start_ms, end_ms)
     ag_ids = discord_conversation_ids(db)
     ag_remote_kinds = remote_conversation_kinds()
-    t3 = _t3_usage(days, end_ms, ag_ids, ag_remote_kinds)
+    cx_discord_ids = discord_thread_ids(db)
+    t3 = _t3_usage(days, end_ms, ag_ids, ag_remote_kinds, cx_discord_ids)
     covered = sorted(t3["by_agent"].keys()) if t3 else []
     covered_set = set(covered)
-    exclude_sql = f" AND COALESCE(agent, '') NOT IN ({','.join('?' for _ in covered)})" if covered else ""
-    case_sql = f"COALESCE(agent, '') NOT IN ({','.join('?' for _ in covered)})" if covered else "1 = 1"
+    placeholders = ",".join("?" for _ in covered)
+    exclude_sql = f" AND (COALESCE(agent, '') NOT IN ({placeholders}) OR {_INDEPENDENT_CEUS_SQL})" if covered else ""
+    case_sql = f"(COALESCE(agent, '') NOT IN ({placeholders}) OR {_INDEPENDENT_CEUS_SQL})" if covered else "1 = 1"
 
     with _report_data() as conn:
         totals = dict(conn.execute(
@@ -599,7 +790,7 @@ def api_overview(
             SELECT
                 COUNT(*) AS events,
                 COUNT(CASE WHEN severity IN ('warning', 'critical') THEN 1 END) AS alerts,
-                COUNT(CASE WHEN category = 'file' THEN 1 END) AS files,
+                COUNT(CASE WHEN {_FILE_ACTIVITY} THEN 1 END) AS files,
                 COUNT(CASE WHEN category = 'agent' THEN 1 END) AS agent_events,
                 COALESCE(SUM(CASE WHEN {case_sql} THEN input_tokens ELSE 0 END), 0) AS input_tokens,
                 COALESCE(SUM(CASE WHEN {case_sql} THEN cached_input_tokens ELSE 0 END), 0) AS cached_input_tokens,
@@ -625,9 +816,10 @@ def api_overview(
                 (*window, *covered),
             )
         ]
+        by_gateway_map = _query_gateway_map(conn, window, ag_ids, ag_remote_kinds, cx_discord_ids, t3, covered_set)
         top = {(r["provider"], r["model"]): r for r in top_models}
         for row, metric, overlap in _usage_overlaps(conn, window):
-            if row["agent"] in covered_set:
+            if row["agent"] in covered_set and row["gateway"] != "ceus":
                 continue
             totals[metric] -= overlap
             model = top.get((row["provider"], row["model"]))
@@ -637,6 +829,10 @@ def api_overview(
                 else:
                     model[metric] -= overlap
                     model["tokens"] -= overlap
+            gw_key = _relabel_codex_gateway(row["gateway"], row["agent"], row["series"], row["originator"], cx_discord_ids)
+            gw_slot = by_gateway_map.get(gw_key)
+            if gw_slot is not None:
+                gw_slot[metric] -= overlap
         if t3:
             for ag_stats in t3["by_agent"].values():
                 totals["input_tokens"] += ag_stats["input_tokens"]
@@ -703,11 +899,11 @@ def api_overview(
             for t in range(series_start_ms, end_ms, bucket_ms)
         ]
         for row in conn.execute(
-            """
+            f"""
             SELECT (ts_ms - ?) / ? AS bucket,
                    COUNT(*) AS total,
                    COUNT(CASE WHEN category = 'agent' THEN 1 END) AS agents,
-                   COUNT(CASE WHEN category = 'file' THEN 1 END) AS files,
+                   COUNT(CASE WHEN {_FILE_ACTIVITY} THEN 1 END) AS files,
                    COUNT(CASE WHEN severity IN ('warning', 'critical') THEN 1 END) AS alerts
             FROM events WHERE ts_ms >= ? AND ts_ms < ?
             GROUP BY bucket
@@ -728,6 +924,8 @@ def api_overview(
             )
         ]
 
+    enrich_t3_runs(recent_events)
+    by_gateway, _ = _finalize_gateway_usage(by_gateway_map, t3, covered_set)
     units = list_restartable_units()
     online_units = sum(1 for u in units if u["active_state"] == "active")
     online_devices = sum(1 for d in devices if d["is_online"])
@@ -751,6 +949,7 @@ def api_overview(
         "devices_summary": {"online": online_devices, "total": len(devices), "devices": devices},
         "host_telemetry": read_host_telemetry(),
         "model_share_summary": model_share_summary,
+        "by_gateway": by_gateway,
         "top_models": top_models,
         "top_projects": top_projects,
         "recent_events": recent_events,
@@ -783,6 +982,12 @@ def api_events(
         safe_q = q.strip().replace('"', '""')
         where.append("e.id IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?)")
         params.append(f'"{safe_q}"*')
+    if category == "agent_model":
+        where.append("e.category IN ('agent', 'model')")
+        category = ""
+    elif category == "file_changes":
+        where.append(_FILE_ACTIVITY)
+        category = ""
     for col, val in (
         ("source", source),
         ("category", category),
@@ -808,6 +1013,7 @@ def api_events(
     params.append(limit)
     with db.read() as conn:
         rows = [_sanitize_event(dict(r)) for r in conn.execute(sql, params)]
+    enrich_t3_runs(rows)
     return {"events": rows}
 
 
@@ -844,8 +1050,7 @@ def api_projects(
 
 # --- Agents & Models ---
 
-@app.get("/api/agents-models")
-def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = Depends(require_auth)):
+def _compute_agents_models(days: int) -> dict[str, Any]:
     end_ms = now_ms()
     window = (end_ms - days * 86_400_000, end_ms)
     ag_ids = discord_conversation_ids(db)
@@ -854,30 +1059,23 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
     t3 = _t3_usage(days, end_ms, ag_ids, ag_remote_kinds, cx_discord_ids)
     covered = sorted(t3["by_agent"].keys()) if t3 else []
     covered_set = set(covered)
-    exclude_sql = f" AND COALESCE(agent, '') NOT IN ({','.join('?' for _ in covered)})" if covered else ""
-
-    def _relabel_codex_gateway(gw: str, ag_name: str, tid: str | None, orig: str | None) -> str:
-        if ag_name != "codex" or gw not in ("codex", "codex-cli", "codex-gateway", "codex-mobile", "codex-t3"):
-            return gw
-        linked = bool(tid and tid in cx_discord_ids)
-        if orig:
-            _, inferred = classify_codex_origin(None, orig, discord_linked=linked)
-            if inferred != "codex":
-                return inferred
-        if gw in ("codex", "codex-cli") and linked:
-            return "codex-gateway"
-        return gw
+    placeholders = ",".join("?" for _ in covered)
+    exclude_sql = f" AND (COALESCE(agent, '') NOT IN ({placeholders}) OR {_INDEPENDENT_CEUS_SQL})" if covered else ""
 
     with _report_data() as conn:
         by_agent = [
             dict(r) for r in conn.execute(
-                """
+                f"""
                 SELECT COALESCE(agent, source) AS agent, COUNT(*) AS runs,
                        SUM(CASE WHEN severity IN ('warning', 'critical') THEN 1 ELSE 0 END) AS errors,
                        COALESCE(SUM(input_tokens), 0) AS input_tokens,
                        COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
                        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                       COALESCE(SUM(CASE WHEN {_INDEPENDENT_CEUS_SQL} THEN input_tokens ELSE 0 END), 0) AS _ceus_input_tokens,
+                       COALESCE(SUM(CASE WHEN {_INDEPENDENT_CEUS_SQL} THEN cached_input_tokens ELSE 0 END), 0) AS _ceus_cached_input_tokens,
+                       COALESCE(SUM(CASE WHEN {_INDEPENDENT_CEUS_SQL} THEN output_tokens ELSE 0 END), 0) AS _ceus_output_tokens,
+                       COALESCE(SUM(CASE WHEN {_INDEPENDENT_CEUS_SQL} THEN cost_usd ELSE 0.0 END), 0.0) AS _ceus_cost_usd
                 FROM events WHERE ts_ms >= ? AND ts_ms < ? AND category = 'agent'
                 GROUP BY COALESCE(agent, source) ORDER BY runs DESC
                 """,
@@ -895,69 +1093,23 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
                        COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
                        MAX(ts) AS last_used
                 FROM events WHERE ts_ms >= ? AND ts_ms < ? AND model IS NOT NULL AND model != ''{exclude_sql}
-                GROUP BY COALESCE(provider, 'unknown'), model, COALESCE(gateway, source) ORDER BY calls DESC LIMIT 40
+                GROUP BY COALESCE(provider, 'unknown'), model, COALESCE(gateway, source) ORDER BY calls DESC
                 """,
                 (*window, *covered),
             )
         ]
-        by_gateway_map: dict[str, dict[str, Any]] = {}
-        for row in conn.execute(
-            """
-            SELECT COALESCE(NULLIF(gateway, ''), source) AS gateway, COALESCE(agent, '') AS agent,
-                   CASE WHEN source = 'antigravity' AND json_valid(details_json)
-                        THEN json_extract(details_json, '$.conversation_id') END AS ag_cid,
-                   CASE WHEN source = 'codex' AND json_valid(details_json)
-                        THEN json_extract(details_json, '$.thread_id') END AS cx_tid,
-                   CASE WHEN source = 'codex' AND json_valid(details_json)
-                        THEN json_extract(details_json, '$.originator') END AS cx_orig,
-                   COUNT(*) AS runs, SUM(CASE WHEN severity IN ('warning', 'critical') THEN 1 ELSE 0 END) AS errors,
-                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                   COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
-                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                   COALESCE(SUM(cost_usd), 0.0) AS cost_usd
-            FROM events WHERE ts_ms >= ? AND ts_ms < ? AND category IN ('agent', 'model')
-            GROUP BY COALESCE(NULLIF(gateway, ''), source), COALESCE(agent, ''), ag_cid, cx_tid, cx_orig
-            """,
-            window,
-        ):
-            gw = str(row["gateway"])
-            ag_name = str(row["agent"])
-            if ag_name == "antigravity" and gw in ("antigravity", "antigravity-cli", "agy-gateway", "antigravity-remote", "antigravity-mobile"):
-                if t3 and "antigravity" in covered_set and "antigravity" not in t3["rolling_agents"]:
-                    # Daily summaries cannot distinguish local conversations.
-                    gw = "antigravity"
-                elif row["ag_cid"] and gw != "agy-gateway":
-                    gw = classify_antigravity_gateway(row["ag_cid"], ag_ids, ag_remote_kinds.get(row["ag_cid"]))
-            if ag_name == "codex":
-                gw = _relabel_codex_gateway(gw, ag_name, row["cx_tid"], row["cx_orig"])
-            if gw == "t3code":
-                gw = "antigravity-t3" if ag_name == "antigravity" else ("codex-t3" if ag_name == "codex" else "t3code")
-            slot = by_gateway_map.setdefault(gw, {
-                "gateway": gw,
-                "runs": 0,
-                "errors": 0,
-                "input_tokens": 0,
-                "cached_input_tokens": 0,
-                "output_tokens": 0,
-                "cost_usd": 0.0,
-            })
-            slot["runs"] += int(row["runs"] or 0)
-            slot["errors"] += int(row["errors"] or 0)
-            slot["input_tokens"] += int(row["input_tokens"] or 0)
-            slot["cached_input_tokens"] += int(row["cached_input_tokens"] or 0)
-            slot["output_tokens"] += int(row["output_tokens"] or 0)
-            slot["cost_usd"] += float(row["cost_usd"] or 0.0)
+        by_gateway_map = _query_gateway_map(conn, window, ag_ids, ag_remote_kinds, cx_discord_ids, t3, covered_set)
         agents = {r["agent"]: r for r in by_agent}
         models = {(r["provider"], r["model"], r["gateway"]): r for r in by_model}
         for row, metric, overlap in _usage_overlaps(conn, window):
-            if row["agent"] in covered_set:
+            if row["agent"] in covered_set and row["gateway"] != "ceus":
                 continue
             if row["agent"] in agents:
                 agents[row["agent"]][metric] -= overlap
             model = models.get((row["provider"], row["model"], row["gateway"]))
             if model is not None:
                 model[metric] -= overlap
-            gw_key = _relabel_codex_gateway(row["gateway"], row["agent"], row["series"], row["originator"])
+            gw_key = _relabel_codex_gateway(row["gateway"], row["agent"], row["series"], row["originator"], cx_discord_ids)
             gw_slot = by_gateway_map.get(gw_key)
             if gw_slot is not None:
                 gw_slot[metric] -= overlap
@@ -971,53 +1123,39 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
             )
         ]
 
-    t3_gateways = dict(t3["by_gateway"]) if t3 else {}
+    enrich_t3_runs(recent_runs)
     t3_models = list(t3["by_model"]) if t3 else []
-    codex_split = bool(t3 and "codex" in t3["rolling_agents"])
-
-    for gw_name, stats in t3_gateways.items():
-        slot = by_gateway_map.setdefault(gw_name, {"gateway": gw_name, "runs": 0, "errors": 0})
-        slot["input_tokens"] = stats["input_tokens"]
-        slot["cached_input_tokens"] = stats["cached_input_tokens"]
-        slot["output_tokens"] = stats["output_tokens"]
-        slot["cost_usd"] = stats["cost_usd"]
-    if t3:
-        for gw_name, slot in by_gateway_map.items():
-            if "codex" in covered_set and not codex_split and (gw_name == "codex" or gw_name.startswith("codex-")):
-                slot["input_tokens"] = None
-                slot["cached_input_tokens"] = None
-                slot["output_tokens"] = None
-                slot["cost_usd"] = None
-            elif "codex" in covered_set and codex_split and (gw_name == "codex" or gw_name.startswith("codex-")) and gw_name not in t3_gateways:
-                slot["input_tokens"] = 0
-                slot["cached_input_tokens"] = 0
-                slot["output_tokens"] = 0
-                slot["cost_usd"] = 0.0
-            elif "antigravity" in covered_set and gw_name in ("antigravity", "antigravity-t3", "antigravity-cli", "agy-gateway", "antigravity-desktop", "antigravity-remote", "antigravity-mobile") and gw_name not in t3_gateways:
-                slot["input_tokens"] = 0
-                slot["cached_input_tokens"] = 0
-                slot["output_tokens"] = 0
-                slot["cost_usd"] = 0.0
-    by_gateway = sorted(
-        by_gateway_map.values(),
-        key=lambda r: (r["runs"], (r["input_tokens"] or 0) + (r["cached_input_tokens"] or 0) + (r["output_tokens"] or 0)),
-        reverse=True,
-    )
+    by_gateway, codex_split = _finalize_gateway_usage(by_gateway_map, t3, covered_set)
 
     if t3:
         for agent_name, stats in t3["by_agent"].items():
             entry = agents.get(agent_name)
             if entry is None:
-                entry = {"agent": agent_name, "runs": 0, "errors": 0}
+                entry = {
+                    "agent": agent_name,
+                    "runs": 0,
+                    "errors": 0,
+                    "_ceus_input_tokens": 0,
+                    "_ceus_cached_input_tokens": 0,
+                    "_ceus_output_tokens": 0,
+                    "_ceus_cost_usd": 0.0,
+                }
                 agents[agent_name] = entry
                 by_agent.append(entry)
-            entry["input_tokens"] = stats["input_tokens"]
-            entry["cached_input_tokens"] = stats["cached_input_tokens"]
-            entry["output_tokens"] = stats["output_tokens"]
-            entry["cost_usd"] = stats["cost_usd"]
+            # Add independent Ceus usage back on top of T3 totals (never double-counted).
+            entry["input_tokens"] = stats["input_tokens"] + int(entry.get("_ceus_input_tokens") or 0)
+            entry["cached_input_tokens"] = stats["cached_input_tokens"] + int(entry.get("_ceus_cached_input_tokens") or 0)
+            entry["output_tokens"] = stats["output_tokens"] + int(entry.get("_ceus_output_tokens") or 0)
+            entry["cost_usd"] = stats["cost_usd"] + float(entry.get("_ceus_cost_usd") or 0.0)
         by_agent.sort(key=lambda r: (r["runs"], r["input_tokens"] + r["cached_input_tokens"] + r["output_tokens"]), reverse=True)
         by_model.extend(t3_models)
         by_model.sort(key=lambda r: r["calls"], reverse=True)
+
+    for entry in by_agent:
+        entry.pop("_ceus_input_tokens", None)
+        entry.pop("_ceus_cached_input_tokens", None)
+        entry.pop("_ceus_output_tokens", None)
+        entry.pop("_ceus_cost_usd", None)
 
     payload: dict[str, Any] = {
         "days": days,
@@ -1037,6 +1175,11 @@ def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = 
             "codex_gateway_split": codex_split,
         }
     return payload
+
+
+@app.get("/api/agents-models")
+def api_agents_models(days: int = Query(7, ge=1, le=30), sess: dict[str, Any] = Depends(require_auth)):
+    return _compute_agents_models(days)
 
 
 # --- Gateways ---
@@ -1262,6 +1405,226 @@ def api_manual_prune(request: Request, sess: dict[str, Any] = Depends(require_au
         action_type="manual_prune", target="database", params=res, result="ok", detail=str(res),
     )
     return {"ok": True, "pruned": res}
+
+
+# --- Ceus (Owner-Only Private Assistant & Alert Inbox) ---
+
+class CeusChatBody(BaseModel):
+    message: str
+    model: str | None = None
+    selected_event_id: int | None = None
+    timeframe_hours: int | None = None
+    context_scope: list[str] | None = None
+
+
+class CeusModelBody(BaseModel):
+    model: str
+
+
+class CeusResetBody(BaseModel):
+    clear_messages: bool = True
+
+
+class CeusMemoryBody(BaseModel):
+    content: str
+    category: str = "note"
+
+
+@app.get("/api/ceus/status")
+async def api_ceus_status(sess: dict[str, Any] = Depends(require_ceus_owner)):
+    return await ceus_service.status()
+
+
+@app.get("/api/ceus/history")
+def api_ceus_history(
+    limit: int = Query(120, ge=1, le=200),
+    sess: dict[str, Any] = Depends(require_ceus_owner),
+):
+    return {
+        "state": ceus_service.store.get_state(),
+        "messages": ceus_service.store.list_messages(limit=limit),
+    }
+
+
+@app.put("/api/ceus/model")
+def api_ceus_set_model(body: CeusModelBody, request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    try:
+        state = ceus_service.set_model(body.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "state": state}
+
+
+@app.post("/api/ceus/chat")
+async def api_ceus_chat(body: CeusChatBody, request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    if body.model is not None:
+        try:
+            validate_model(body.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    if not (body.message or "").strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+    if len(body.message) > 8_000:
+        raise HTTPException(status_code=400, detail="Message exceeds maximum length of 8000 characters.")
+    if ceus_service._active_lock.locked():
+        raise HTTPException(status_code=409, detail="Ceus is already answering another request.")
+
+    async def gen():
+        try:
+            async for chunk in ceus_service.stream_chat(
+                message=body.message,
+                model=body.model,
+                selected_event_id=body.selected_event_id,
+                timeframe_hours=body.timeframe_hours,
+                context_scope=body.context_scope,
+                is_disconnected=request.is_disconnected,
+            ):
+                yield chunk
+        except ValueError as exc:
+            yield f"event: error\ndata: {json.dumps({'code': 'bad_request', 'message': str(exc)})}\n\n"
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/ceus/compact")
+async def api_ceus_compact(request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    res = await ceus_service.compact()
+    if not res.get("ok"):
+        status = 409 if res.get("code") == "busy" else (503 if res.get("code") in ("unavailable", "disabled") else 400)
+        raise HTTPException(status_code=status, detail=res.get("message", "Could not compact conversation."))
+    return res
+
+
+@app.post("/api/ceus/reset")
+async def api_ceus_reset(body: CeusResetBody, request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    res = await ceus_service.reset(clear_messages=body.clear_messages)
+    if not res.get("ok"):
+        raise HTTPException(status_code=409, detail=res.get("message", "Could not reset conversation."))
+    return res
+
+
+@app.get("/api/ceus/memory")
+def api_ceus_memory_list(sess: dict[str, Any] = Depends(require_ceus_owner)):
+    return {
+        "items": ceus_service.store.list_memory(),
+        "budget": ceus_service.store.memory_budget(),
+    }
+
+
+@app.post("/api/ceus/memory")
+def api_ceus_memory_add(body: CeusMemoryBody, request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    try:
+        item = ceus_service.store.add_memory(body.content, body.category)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "item": item, "budget": ceus_service.store.memory_budget()}
+
+
+@app.put("/api/ceus/memory/{mem_id}")
+def api_ceus_memory_update(mem_id: int, body: CeusMemoryBody, request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    try:
+        item = ceus_service.store.update_memory(mem_id, body.content, body.category)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not item:
+        raise HTTPException(status_code=404, detail="Memory note not found")
+    return {"ok": True, "item": item, "budget": ceus_service.store.memory_budget()}
+
+
+@app.delete("/api/ceus/memory/{mem_id}")
+def api_ceus_memory_delete(mem_id: int, request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    if not ceus_service.store.delete_memory(mem_id):
+        raise HTTPException(status_code=404, detail="Memory note not found")
+    return {"ok": True, "budget": ceus_service.store.memory_budget()}
+
+
+@app.get("/api/ceus/alerts")
+def api_ceus_alerts_list(
+    status: str = "",
+    include_dismissed: bool = False,
+    limit: int = Query(80, ge=1, le=200),
+    sess: dict[str, Any] = Depends(require_ceus_owner),
+):
+    return {
+        "alerts": ceus_service.store.list_alerts(status=status, include_dismissed=include_dismissed, limit=limit),
+        "unread_count": ceus_service.store.unread_alert_count(),
+    }
+
+
+@app.post("/api/ceus/alerts/read-all")
+def api_ceus_alerts_read_all(request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    count = ceus_service.store.mark_all_alerts_read()
+    return {"ok": True, "updated": count, "unread_count": ceus_service.store.unread_alert_count()}
+
+
+@app.post("/api/ceus/alerts/{alert_id}/read")
+def api_ceus_alerts_read(alert_id: int, request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    if not ceus_service.store.mark_alert_read(alert_id):
+        raise HTTPException(status_code=404, detail="Alert not found")
+    return {"ok": True, "unread_count": ceus_service.store.unread_alert_count()}
+
+
+@app.post("/api/ceus/alerts/dismiss-all")
+def api_ceus_alerts_dismiss_all(request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    count = ceus_service.store.dismiss_all_alerts()
+    return {"ok": True, "updated": count, "unread_count": ceus_service.store.unread_alert_count()}
+
+
+@app.post("/api/ceus/alerts/{alert_id}/dismiss")
+def api_ceus_alerts_dismiss(alert_id: int, request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    _require_csrf(request)
+    if not ceus_service.store.dismiss_alert(alert_id):
+        raise HTTPException(status_code=404, detail="Alert not found")
+    return {"ok": True, "unread_count": ceus_service.store.unread_alert_count()}
+
+
+def _session_is_ceus_owner(token: str | None) -> bool:
+    sess = get_session(db, token)
+    return bool(sess and _is_ceus_owner(sess.get("username")))
+
+
+@app.get("/api/ceus/stream")
+async def api_ceus_stream(request: Request, sess: dict[str, Any] = Depends(require_ceus_owner)):
+    token = request.cookies.get(COOKIE_NAME)
+    q = ceus_service.alerts.subscribe()
+
+    async def gen():
+        try:
+            yield f"event: ready\ndata: {json.dumps({'ok': True, 'unread_count': ceus_service.store.unread_alert_count()})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if not await asyncio.to_thread(_session_is_ceus_owner, token):
+                        break
+                    yield f"event: alert\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    if not await asyncio.to_thread(_session_is_ceus_owner, token):
+                        break
+                    yield ": keepalive\n\n"
+        finally:
+            ceus_service.alerts.unsubscribe(q)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 # --- Frontend SPA Static Hosting ---

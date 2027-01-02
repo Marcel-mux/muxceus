@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import sqlite3
 import threading
 import time
@@ -187,6 +188,66 @@ CREATE TABLE IF NOT EXISTS device_registry (
     last_event_ts TEXT,
     notes TEXT
 );
+
+CREATE TABLE IF NOT EXISTS ceus_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    conversation_id TEXT,
+    selected_model TEXT NOT NULL DEFAULT 'gemini-helium-xhigh',
+    last_compacted_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ceus_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    model TEXT,
+    actual_model TEXT,
+    status TEXT NOT NULL DEFAULT 'complete',
+    error_code TEXT,
+    selected_event_id INTEGER,
+    context_domains_json TEXT,
+    cited_event_ids_json TEXT,
+    input_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    output_tokens INTEGER,
+    thinking_tokens INTEGER,
+    duration_ms INTEGER,
+    created_ts TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ceus_messages_ms ON ceus_messages(created_ms DESC);
+
+CREATE TABLE IF NOT EXISTS ceus_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'note' CHECK (category IN ('note', 'preference')),
+    created_ts TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ts TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ceus_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER,
+    group_key TEXT NOT NULL UNIQUE,
+    severity TEXT NOT NULL CHECK (severity IN ('warning', 'critical', 'recovery')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'recovered')),
+    source TEXT NOT NULL,
+    category TEXT NOT NULL,
+    action TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    first_ts TEXT NOT NULL,
+    first_ms INTEGER NOT NULL,
+    last_ts TEXT NOT NULL,
+    last_ms INTEGER NOT NULL,
+    dismissed_at TEXT,
+    read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ceus_alerts_active ON ceus_alerts(status, last_ms DESC);
 """
 
 
@@ -198,44 +259,102 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+_READ_POOL_SIZE = 4
+_SQLITE_CACHE_SIZE_KIB = 1024
+
+
 class Database:
     def __init__(self, path: Path | str = DB_PATH):
         self.path = Path(path)
         self._write_lock = threading.RLock()
+        self._write_conn: sqlite3.Connection | None = None
+        self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=_READ_POOL_SIZE)
         self._local = threading.local()
         ensure_data_dirs()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.init_schema()
 
-    def _get_conn(self) -> sqlite3.Connection:
-        conn = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = sqlite3.connect(str(self.path), timeout=15.0, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
+    def _open_conn(self, *, set_wal: bool = False) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.path), timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        if set_wal:
             conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA foreign_keys = ON")
-            self._local.conn = conn
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(f"PRAGMA cache_size = -{_SQLITE_CACHE_SIZE_KIB}")
         return conn
+
+    def _get_write_conn(self) -> sqlite3.Connection:
+        if self._write_conn is None:
+            self._write_conn = self._open_conn(set_wal=True)
+        return self._write_conn
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
-        yield self._get_conn()
+        if getattr(self._local, "write_depth", 0) > 0 and self._write_conn is not None:
+            yield self._write_conn
+            return
+        read_depth = getattr(self._local, "read_depth", 0)
+        if read_depth > 0:
+            self._local.read_depth = read_depth + 1
+            try:
+                yield self._local.read_conn
+            finally:
+                self._local.read_depth = read_depth
+            return
+        try:
+            conn = self._read_pool.get_nowait()
+        except queue.Empty:
+            conn = self._open_conn()
+        self._local.read_conn = conn
+        self._local.read_depth = 1
+        try:
+            yield conn
+        finally:
+            self._local.read_depth = 0
+            self._local.read_conn = None
+            if conn.in_transaction:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+            try:
+                self._read_pool.put_nowait(conn)
+            except queue.Full:
+                conn.close()
 
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
         with self._write_lock:
-            conn = self._get_conn()
+            conn = self._get_write_conn()
+            depth = getattr(self._local, "write_depth", 0)
+            self._local.write_depth = depth + 1
             try:
                 yield conn
-                conn.commit()
+                if depth == 0:
+                    conn.commit()
             except Exception:
-                conn.rollback()
+                if depth == 0:
+                    conn.rollback()
                 raise
+            finally:
+                self._local.write_depth = depth
+
+    def close(self) -> None:
+        with self._write_lock:
+            if self._write_conn is not None:
+                self._write_conn.close()
+                self._write_conn = None
+        while True:
+            try:
+                conn = self._read_pool.get_nowait()
+            except queue.Empty:
+                break
+            conn.close()
 
     def init_schema(self) -> None:
         with self._write_lock:
-            conn = self._get_conn()
+            conn = self._get_write_conn()
             conn.executescript(_SCHEMA_SQL)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
             if "cached_input_tokens" not in cols:

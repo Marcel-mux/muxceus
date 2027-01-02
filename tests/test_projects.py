@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -140,3 +141,24 @@ def test_t3code_collector_uses_project_id_column(tmp_path, monkeypatch):
     with store.read() as conn:
         row = conn.execute("SELECT project FROM events LIMIT 1").fetchone()
     assert row["project"] == "app-alpha"
+
+
+def test_t3_selection_is_run_specific_and_does_not_create_model_usage(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_mod, "ensure_data_dirs", lambda: None)
+    path = tmp_path / "t3.sqlite"
+    _make_t3_db(path, tmp_path / "projects", tmp_path / "other")
+    monkeypatch.setitem(t3_mod.EXTERNAL_SOURCES, "t3_db", path)
+    store = db_mod.Database(tmp_path / "events.db")
+    with sqlite3.connect(path) as con:
+        con.execute("ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT")
+        con.execute("UPDATE orchestration_v2_projection_runs SET payload_json = ?",
+                    (json.dumps({"modelSelection": {"model": "selected-test", "options": ["hidden"]}}),))
+    assert t3_mod.collect_t3code(store, EventBus(store)) == 1
+    with store.read() as conn:
+        row = dict(conn.execute("SELECT * FROM events").fetchone())
+    assert row["model"] is None
+    assert json.loads(row["details_json"])["selected_model"] == "selected-test"
+    assert "hidden" not in str(row)
+    old = [{**row, "details_json": value} for value in ['{"run_id":"r1"}', '{"run_id":"r2"}', 'bad']]
+    t3_mod.enrich_t3_runs(old)
+    assert [r.get("selected_model") for r in old] == ["selected-test", None, None]
