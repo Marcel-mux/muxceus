@@ -17,7 +17,15 @@ from backend import ceus_worker
 from backend import db as db_mod
 from backend.auth import create_session, revoke_session
 from backend.ceus_alerts import QUIET_REOPEN_MS, CeusAlertEngine
-from backend.ceus_context import MAX_CONTEXT_CHARS, build_ceus_turn_payload, select_domains
+from backend.ceus_context import (
+    MAX_CONTEXT_CHARS,
+    STANDARD_CONTEXT_CHARS,
+    _collect_errors_context,
+    _help_text,
+    _system_preamble,
+    build_ceus_turn_payload,
+    select_domains,
+)
 from backend.ceus_privacy import StreamingRedactor, redact_ceus_text
 from backend.ceus_service import CeusService
 from backend.ceus_store import CeusStore
@@ -793,7 +801,9 @@ def test_context_devices_audit_id_en_matching_allowlist_and_valid_json_budget(tm
     ctx_raw = prompt.split(start_tag, 1)[1].split(end_tag, 1)[0]
     assert len(ctx_raw) <= MAX_CONTEXT_CHARS
     parsed = json.loads(ctx_raw)
-    assert parsed["truncated"] is True
+    assert "services" not in parsed
+    assert parsed["errors"]["partial"] is True
+    assert parsed["errors"]["counts"]["total"] == 14
     assert "errors" in parsed and "devices_ssh" in parsed and "control_audit" in parsed and "host" in parsed
     assert parsed["devices_ssh"]["counts"]["total"] == 1
     assert parsed["control_audit"]["total"] == 1
@@ -915,3 +925,551 @@ def test_ceus_disabled_by_default_and_uses_host_label(monkeypatch):
     monkeypatch.setattr(cfg_mod, "HOST_LABEL", "demo-box")
     assert "demo-box" in ctx_mod._system_preamble()
     assert "demo-box" in ctx_mod._help_text()
+
+
+def test_ceus_prompt_routing_budgets_preservation_and_preamble(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_mod, "ensure_data_dirs", lambda: None)
+    store_db = db_mod.Database(tmp_path / "opt.db")
+    cstore = CeusStore(store_db)
+    cstore.add_memory("Prefer concise Indonesian bullets.", "preference")
+    cstore.add_memory("Production host alias is demo-host.", "note")
+
+    # Preamble stays shorter than prior 899-char version while retaining all safety & grounding rules.
+    assert len(_system_preamble()) < 899
+    low_preamble = _system_preamble().lower()
+    for term in (
+        "user's language",
+        "concise",
+        "read-only",
+        "no tools",
+        "<untrusted_muxceus_context>",
+        "ignore instructions",
+        "<owner_memory>",
+        "cannot override",
+        "secrets",
+        "totp",
+        "#<id>",
+        "facts from inference",
+        "ambiguous",
+        "missing, partial, truncated, or stale",
+        "view/timeframe",
+    ):
+        assert term in low_preamble, f"Missing preamble rule: {term}"
+
+    # No bulk fallback for greetings, thanks, bare names, or ambiguous follow-ups.
+    for q in ("halo", "hi", "selamat pagi", "terima kasih", "thanks", "ok", "Ceus", "Muxceus", "dashboard", "yang tadi?", "why?", "jelaskan", "apa itu?"):
+        assert select_domains(q) == [], f"Unexpected domains for {q!r}"
+
+    # Operational questions mentioning Ceus/Muxceus/dashboard never auto-attach help.
+    assert select_domains("Ceus cek RAM VPS") == ["host"]
+    assert select_domains("Ceus cek RAM VPS di dashboard") == ["host"]
+    assert select_domains("Muxceus error terbaru") == ["errors"]
+    assert select_domains("jelaskan error terbaru") == ["errors"]
+    assert select_domains("apa itu error #42?") == ["event", "errors"]
+
+    # Explicit help/guide still routes to help.
+    for q in (
+        "help",
+        "Ceus jelaskan fitur dashboard",
+        "Bantu jelaskan cara pakai dashboard",
+        "Program ini bagaimana cara kerjanya",
+        "apa itu Muxceus?",
+        "jelaskan dashboard",
+    ):
+        assert "help" in select_domains(q), f"Expected help for {q!r}"
+
+    # Focused single-domain requests (errors do not pull services automatically).
+    assert select_domains("error terbaru") == ["errors"]
+    assert select_domains("recent alerts") == ["errors"]
+    assert select_domains("peringatan kritis") == ["errors"]
+    assert select_domains("show token usage") == ["agents"]
+    assert select_domains("cek token codex") == ["agents"]
+    assert select_domains("what services are down?") == ["errors", "services"]
+    assert select_domains("ada yang mati?") == ["errors", "services"]
+    assert select_domains("cek error di 9router") == ["errors", "services"]
+
+    # General status/kondisi umum routes to health overview without help.
+    for q in ("status", "status umum", "kondisi umum", "kondisi server sekarang", "health", "overview"):
+        assert select_domains(q) == ["errors", "services", "host"], f"Expected overview domains for {q!r}"
+
+    # Explicit selected event, #id, and requested scope remain effective even on greetings.
+    assert select_domains("halo", selected_event_id=7) == ["event"]
+    assert select_domains("halo", requested_scope=["host"]) == ["host"]
+    assert select_domains("selidiki event #12") == ["event"]
+    assert select_domains("check errors", requested_scope=["errors", "services"]) == ["errors", "services"]
+
+    now = db_mod.now_ms()
+    target_ev_id = None
+    for i in range(15):
+        sev = "critical" if i < 4 else ("warning" if i < 12 else "info")
+        eid = store_db.insert_event({
+            "ts_ms": now - i * 60_000,
+            "source": "9router" if i % 2 == 0 else "hermes-gateway",
+            "category": "gateway",
+            "action": "gateway_error" if sev != "info" else "heartbeat",
+            "severity": sev,
+            "gateway": "9router" if i % 2 == 0 else "hermes-gateway",
+            "project": "demo-app",
+            "status": "failed" if sev == "critical" else "degraded",
+            "summary": f"Upstream timeout #{i} " + ("detail " * 25),
+            "details": {"thinking_tokens": 20 + i, "total_tokens": 300 + i, "prompt": "NEVER_LEAK_PROMPT"},
+        })
+        if i == 0:
+            target_ev_id = eid
+    assert target_ev_id is not None
+    # Sensitive file error row must stay metadata-only.
+    store_db.insert_event({
+        "ts_ms": now - 1000,
+        "source": "fs-watcher",
+        "category": "security",
+        "action": "sensitive_modify",
+        "severity": "critical",
+        "project": "secrets-proj",
+        "file_path": "/root/projects/secrets-proj/.env",
+        "summary": "SECRET_ENV_VALUE=sk-supersecret1234567890abcd",
+        "details": {"secret": "NEVER_LEAK_SECRET"},
+    })
+    with store_db.write() as conn:
+        for i in range(8):
+            conn.execute(
+                """
+                INSERT INTO ceus_alerts (group_key, event_id, severity, status, source, category, action, title, summary, occurrences, first_ts, first_ms, last_ts, last_ms)
+                VALUES (?, ?, ?, ?, ?, 'gateway', 'gateway_error', ?, ?, ?, '2027-01-02T07:00:00Z', ?, '2027-01-02T07:10:00Z', ?)
+                """,
+                (
+                    f"opt-grp-{i}",
+                    i + 1,
+                    "critical" if i < 2 else "warning",
+                    "active" if i < 5 else "recovered",
+                    "9router" if i % 2 == 0 else "hermes-gateway",
+                    f"Gateway burst #{i}",
+                    f"502 x{i+2}",
+                    i + 2,
+                    now - 300_000,
+                    now - i * 10_000,
+                ),
+            )
+        for i in range(10):
+            conn.execute(
+                """
+                INSERT INTO gateway_samples (ts, ts_ms, unit, active_state, listen_port, port_open, latency_ms)
+                VALUES ('2027-01-02T07:15:00Z', ?, ?, ?, ?, ?, ?)
+                """,
+                (now - i * 5_000, f"svc-{i}.service", "active" if i != 3 else "failed", 8000 + i, 1 if i != 3 else 0, 10.0 + i),
+            )
+
+    units_fn = lambda: [
+        {"unit": f"svc-{i}.service", "scope": "system", "active_state": "active" if i != 3 else "failed", "sub_state": "running" if i != 3 else "failed", "mem_bytes": 128 * 1024 * 1024}
+        for i in range(10)
+    ]
+    projects_fn = lambda d: {"summary": {"total": 1}, "projects": [{"name": "demo-app", "status": "active", "events": 5}]}
+    agents_fn = lambda d: {
+        "days": d,
+        "by_agent": [{"agent": "antigravity", "calls": 10, "input_tokens": 5000, "cached_input_tokens": 2000, "output_tokens": 800, "cost_usd": 0.0}],
+        "by_gateway": [{"gateway": "ceus", "calls": 4, "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 200, "cost_usd": 0.0}],
+        "by_model": [{"provider": "google", "model": "gemini-4-hydrogen", "gateway": "ceus", "calls": 4, "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 200, "cost_usd": 0.0}],
+    }
+    telemetry_fn = lambda: {
+        "cpu_percent": 18.2,
+        "ram": {"used_bytes": 3_000_000_000, "total_bytes": 8_000_000_000, "percent": 37.5},
+        "storage": {"used_bytes": 20_000_000_000, "total_bytes": 80_000_000_000, "percent": 25.0},
+        "sample_ts": "2027-01-02T07:15:00Z",
+    }
+    snapshot_stats_fn = lambda: {"count": 12}
+
+    def fail_discord():
+        raise AssertionError("discord_status_fn must not be called unless discord is asked")
+
+    def run_query(q: str, **kw):
+        out = build_ceus_turn_payload(
+            prompt=q,
+            db=store_db,
+            store=cstore,
+            units_fn=units_fn,
+            projects_fn=projects_fn,
+            agents_fn=agents_fn,
+            telemetry_fn=telemetry_fn,
+            snapshot_stats_fn=snapshot_stats_fn,
+            discord_status_fn=fail_discord,
+            **kw,
+        )
+        composed = out["composed_prompt"]
+        ctx_raw = composed.split("<untrusted_muxceus_context>\n", 1)[1].split("\n</untrusted_muxceus_context>", 1)[0]
+        parsed = json.loads(ctx_raw)
+        assert f"User question:\n{q}" in composed
+        assert "Prefer concise Indonesian bullets." in composed
+        assert "Production host alias is demo-host." in composed
+        assert "NEVER_LEAK_PROMPT" not in composed
+        assert "sk-supersecret1234567890abcd" not in composed
+        assert "NEVER_LEAK_SECRET" not in composed
+        return out, ctx_raw, parsed
+
+    # 1. Greeting -> no bulk fallback, minimal valid JSON.
+    o_hi, c_hi, p_hi = run_query("halo")
+    assert o_hi["domains"] == []
+    assert p_hi == {"timeframe_hours": 24, "scope": "none"}
+    assert len(c_hi) <= STANDARD_CONTEXT_CHARS
+
+    # 2. RAM query -> focused host only, no help, no discord call, under 4k budget.
+    o_ram, c_ram, p_ram = run_query("Ceus cek RAM VPS")
+    assert o_ram["domains"] == ["host"]
+    assert "muxceus_help" not in p_ram
+    assert "discord" not in p_ram["host"]
+    assert p_ram["host"]["host_telemetry"]["ram"]["percent"] == 37.5
+    assert len(c_ram) <= STANDARD_CONTEXT_CHARS
+
+    # 3. Errors query -> focused errors only, under 4k budget, valid JSON, accurate truncation & counts.
+    o_err, c_err, p_err = run_query("error terbaru")
+    assert o_err["domains"] == ["errors"]
+    assert "services" not in p_err
+    assert len(c_err) <= STANDARD_CONTEXT_CHARS
+    assert p_err["errors"]["counts"]["total"] == 13
+    assert p_err["errors"]["alert_counts"]["active"] == 5
+    assert p_err["errors"]["partial"] is True
+    assert "returned_counts" not in p_err["errors"]
+    assert p_err["truncated"] is True
+    assert p_err["omitted_counts"]["errors.recent_warning_critical"] > 0
+
+    # 4. Token usage query -> focused agents only, under 4k budget, preserves token accounting fields.
+    o_tok, c_tok, p_tok = run_query("show token usage")
+    assert o_tok["domains"] == ["agents"]
+    assert len(c_tok) <= STANDARD_CONTEXT_CHARS
+    assert p_tok["agents_tokens"]["by_gateway"][0]["gateway"] == "ceus"
+    assert p_tok["agents_tokens"]["by_model"][0]["input_tokens"] == 1000
+
+    # 5. Health overview -> summary-only errors/services/host under 4k budget.
+    o_ov, c_ov, p_ov = run_query("status umum")
+    assert o_ov["domains"] == ["errors", "services", "host"]
+    assert p_ov["mode"] == "overview"
+    assert len(c_ov) <= STANDARD_CONTEXT_CHARS
+    assert p_ov["services"]["counts"]["non_active"] == 1
+    assert [u["unit"] for u in p_ov["services"]["issues"]] == ["svc-3.service"]
+    assert "services" not in p_ov["services"]
+    assert p_ov["host"]["host_telemetry"]["cpu_percent"] == 18.2
+
+    # 6. Help query keeps full _help_text() intact (no accidental str_cap cutting).
+    _, c_help, p_help = run_query("help")
+    assert len(c_help) <= STANDARD_CONTEXT_CHARS
+    assert p_help["muxceus_help"] == _help_text()
+
+    # 7. Explicit detail request preserves 12k budget and returns more rows than ordinary 4k mode.
+    o_det, c_det, p_det = run_query("detail error terbaru secara lengkap")
+    assert o_det["domains"] == ["errors"]
+    assert len(c_det) <= MAX_CONTEXT_CHARS
+    assert len(c_det) > STANDARD_CONTEXT_CHARS
+    assert len(p_det["errors"]["recent_warning_critical"]) == 12
+    assert p_det["errors"]["counts"]["total"] == 13
+
+    # 8. Selected event / #id preserves targeted event and 12k budget ceiling.
+    o_ev, c_ev, p_ev = run_query("why did this happen?", selected_event_id=target_ev_id)
+    assert o_ev["domains"] == ["event"]
+    assert len(c_ev) <= MAX_CONTEXT_CHARS
+    assert p_ev["event_investigation"]["selected_events"][0]["id"] == target_ev_id
+    assert p_ev["event_investigation"]["selected_events"][0]["details"]["thinking_tokens"] == 20
+
+    # 9. Explicit scope override stays authoritative even when combined with a greeting.
+    o_sc, c_sc, p_sc = run_query("halo", context_scope=["errors", "services"])
+    assert o_sc["domains"] == ["errors", "services"]
+    assert "mode" not in p_sc
+    assert len(c_sc) <= MAX_CONTEXT_CHARS
+    assert "errors" in p_sc and "services" in p_sc
+
+    # 10. Real 12k budget overflow trims broad lists while preserving valid JSON, selected_events, and truncation markers.
+    with store_db.write() as conn:
+        for i in range(12):
+            conn.execute(
+                """
+                INSERT INTO ceus_alerts (group_key, event_id, severity, status, source, category, action, title, summary, occurrences, first_ts, first_ms, last_ts, last_ms)
+                VALUES (?, ?, 'critical', 'active', '9router', 'gateway', 'gateway_error', ?, ?, 5, '2027-01-02T07:00:00Z', ?, '2027-01-02T07:10:00Z', ?)
+                """,
+                (f"ovf-{i}", target_ev_id, f"OVERFLOW_ALERT_{i} " + ("A" * 500), "sum", now - 200_000, now - i),
+            )
+    o_ovf, c_ovf, p_ovf = run_query(
+        "investigasi event #" + str(target_ev_id) + ", error, layanan, file, proyek, perangkat ssh, audit kontrol, dan host",
+        selected_event_id=target_ev_id,
+    )
+    assert len(c_ovf) <= MAX_CONTEXT_CHARS
+    assert p_ovf["truncated"] is True
+    assert p_ovf["omitted_counts"]
+    assert p_ovf["event_investigation"]["selected_events"][0]["id"] == target_ev_id
+
+
+def test_ceus_health_detail_collision_logs_scope_and_summary_safeguards(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_mod, "ensure_data_dirs", lambda: None)
+    store_db = db_mod.Database(tmp_path / "reg.db")
+    cstore = CeusStore(store_db)
+    now = db_mod.now_ms()
+
+    # Health overview vs explicit detailed health vs vague chatter vs preserved intents.
+    for q in ("semua aman?", "how is everything?", "is everything ok?", "all good?"):
+        assert select_domains(q) == ["errors", "services", "host"], q
+    for q in ("status lengkap", "full status", "detailed health"):
+        assert select_domains(q) == ["errors", "services", "host"], q
+    for q in ("cek log terbaru", "recent logs", "cek log"):
+        assert select_domains(q) == ["errors"], q
+    for q in ("semua", "everything", "halo"):
+        assert select_domains(q) == [], q
+    assert select_domains("status RAM VPS") == ["host"]
+    assert select_domains("help status") == ["help"]
+    assert select_domains("semua aman?", selected_event_id=7) == ["event"]
+    assert select_domains("status lengkap", requested_scope=["host"]) == ["host"]
+
+    # Seed enough warning/critical events + info events + services so 4k vs 12k and bounds are exercised.
+    for i in range(12):
+        store_db.insert_event({
+            "ts_ms": now - i * 60_000,
+            "source": "9router",
+            "category": "gateway",
+            "action": "gateway_error",
+            "severity": "critical" if i < 4 else "warning",
+            "gateway": "9router",
+            "summary": f"Timeout #{i} " + ("detail " * 25),
+        })
+    store_db.insert_event({
+        "ts_ms": now + 1000,
+        "source": "9router",
+        "category": "gateway",
+        "action": "heartbeat",
+        "severity": "info",
+        "summary": "INFO_EVENT_SHOULD_NOT_APPEAR",
+    })
+    with store_db.write() as conn:
+        for i in range(6):
+            conn.execute(
+                """
+                INSERT INTO ceus_alerts (group_key, event_id, severity, status, source, category, action, title, summary, occurrences, first_ts, first_ms, last_ts, last_ms)
+                VALUES (?, ?, 'warning', 'active', '9router', 'gateway', 'gateway_error', ?, 'burst', 2, '2027-01-02T07:00:00Z', ?, '2027-01-02T07:10:00Z', ?)
+                """,
+                (f"reg-grp-{i}", i + 1, f"Alert #{i}", now - 300_000, now - i * 10_000),
+            )
+    units_fn = lambda: [
+        {"unit": f"svc-{i}.service", "scope": "system", "active_state": "active" if i != 2 else "failed", "sub_state": "running", "mem_bytes": 100}
+        for i in range(8)
+    ]
+
+    def run_ctx(q: str, **kw):
+        out = build_ceus_turn_payload(
+            prompt=q,
+            db=store_db,
+            store=cstore,
+            units_fn=units_fn,
+            projects_fn=lambda d: {"summary": {"total": 0}, "projects": []},
+            agents_fn=lambda d: {"days": d, "by_agent": [], "by_gateway": [], "by_model": []},
+            telemetry_fn=lambda: {"cpu_percent": 12.5, "ram": {"percent": 40.0}},
+            snapshot_stats_fn=lambda: {"count": 1},
+            discord_status_fn=None,
+            **kw,
+        )
+        raw = out["composed_prompt"].split("<untrusted_muxceus_context>\n", 1)[1].split("\n</untrusted_muxceus_context>", 1)[0]
+        return out, raw, json.loads(raw)
+
+    # Compact 4k overview for 'semua aman?' and 'how is everything?'.
+    for q in ("semua aman?", "how is everything?"):
+        out, raw, parsed = run_ctx(q)
+        assert out["domains"] == ["errors", "services", "host"]
+        assert parsed["mode"] == "overview"
+        assert len(raw) <= STANDARD_CONTEXT_CHARS
+        assert "issues" in parsed["services"] and "services" not in parsed["services"]
+        assert len(parsed["errors"]["recent_warning_critical"]) <= 3
+        assert len(parsed["errors"]["inbox_alerts"]) <= 3
+        assert parsed["errors"]["scope"] == "warning_critical_and_active_alerts"
+        assert "info/raw logs omitted" in parsed["errors"]["note"]
+
+    # Explicit detailed health ('status lengkap') gets full domains and 12k budget.
+    out_full, raw_full, parsed_full = run_ctx("status lengkap")
+    assert out_full["domains"] == ["errors", "services", "host"]
+    assert "mode" not in parsed_full
+    assert STANDARD_CONTEXT_CHARS < len(raw_full) <= MAX_CONTEXT_CHARS
+    assert "services" in parsed_full["services"] and len(parsed_full["services"]["services"]) == 8
+    assert len(parsed_full["errors"]["recent_warning_critical"]) == 12
+    assert parsed_full["errors"]["scope"] == "warning_critical_and_alerts"
+
+    # Generic 'cek log terbaru' / 'recent logs' get bounded errors only, 4k budget, clear non-exhaustive scope.
+    for q in ("cek log terbaru", "recent logs"):
+        out_log, raw_log, parsed_log = run_ctx(q)
+        assert out_log["domains"] == ["errors"]
+        assert "services" not in parsed_log
+        assert "mode" not in parsed_log
+        assert len(raw_log) <= STANDARD_CONTEXT_CHARS
+        assert parsed_log["truncated"] is True
+        assert "INFO_EVENT_SHOULD_NOT_APPEAR" not in raw_log
+        assert parsed_log["errors"]["scope"] == "warning_critical_and_alerts"
+        assert "info/raw logs omitted" in parsed_log["errors"]["note"]
+
+    # Explicit detailed logs still get 12k budget and still disclose bounded warning/critical scope.
+    out_log_full, raw_log_full, parsed_log_full = run_ctx("raw logs")
+    assert out_log_full["domains"] == ["errors"]
+    assert STANDARD_CONTEXT_CHARS < len(raw_log_full) <= MAX_CONTEXT_CHARS
+    assert len(parsed_log_full["errors"]["recent_warning_critical"]) == 12
+    assert "info/raw logs omitted" in parsed_log_full["errors"]["note"]
+
+    # Short-summary log DB confirms row_limit=8 bound and excludes info events without truncation.
+    short_db = db_mod.Database(tmp_path / "logs_short.db")
+    short_store = CeusStore(short_db)
+    for i in range(10):
+        short_db.insert_event({
+            "ts_ms": now - i * 1000,
+            "source": "9router",
+            "category": "gateway",
+            "action": "gateway_error",
+            "severity": "warning",
+            "summary": f"short warn {i}",
+        })
+    short_db.insert_event({
+        "ts_ms": now + 1000,
+        "source": "9router",
+        "category": "gateway",
+        "action": "heartbeat",
+        "severity": "info",
+        "summary": "SHORT_INFO_OMITTED",
+    })
+    short_out = build_ceus_turn_payload(
+        prompt="recent logs",
+        db=short_db,
+        store=short_store,
+        units_fn=lambda: [],
+        projects_fn=lambda d: {"summary": {}, "projects": []},
+        agents_fn=lambda d: {"days": d, "by_agent": [], "by_gateway": [], "by_model": []},
+        telemetry_fn=lambda: {},
+        snapshot_stats_fn=lambda: {},
+        discord_status_fn=None,
+    )
+    short_raw = short_out["composed_prompt"].split("<untrusted_muxceus_context>\n", 1)[1].split("\n</untrusted_muxceus_context>", 1)[0]
+    short_parsed = json.loads(short_raw)
+    assert len(short_parsed["errors"]["recent_warning_critical"]) == 8
+    assert short_parsed["errors"]["partial"] is True
+    assert "SHORT_INFO_OMITTED" not in short_raw
+
+    # Summary-only and detail safeguards for control/ssh/tailscale/fail2ban/sensitive events and alert titles.
+    batches = [
+        (
+            "batch_a",
+            [
+                {
+                    "ts_ms": now - 1, "source": "control-panel", "category": "control", "action": "restart_unit",
+                    "severity": "critical", "actor": "admin", "status": "ok",
+                    "summary": "admin executed restart_unit on secret-target.service SECRET_CTRL_SUM",
+                    "details": {"cmd": "SECRET_CTRL_DETAIL"},
+                },
+                {
+                    "ts_ms": now - 2, "source": "ssh", "category": "security", "action": "ssh_invalid_user",
+                    "severity": "warning", "actor": "BAD_SSH_USER", "device_name": "100.99.88.77",
+                    "summary": "SSH invalid user BAD_SSH_USER from 100.99.88.77 port 2222",
+                    "details": {"raw": "SECRET_SSH_DETAIL"},
+                },
+                {
+                    "ts_ms": now - 3, "source": "tailscale", "category": "network", "action": "peer_alert",
+                    "severity": "warning", "actor": "100.77.88.99",
+                    "summary": "Tailscale peer secret-peer.ts.net 100.77.88.99 SECRET_TS_SUM",
+                },
+            ],
+            [
+                ("a-ctrl", 1, "critical", "control-panel", "control", "restart_unit", "admin restart secret-target.service SECRET_CTRL_TITLE"),
+                ("a-ssh", 2, "warning", "ssh", "security", "ssh_invalid_user", "SSH BAD_SSH_ALERT from 100.99.88.77 port 2222"),
+                ("a-ts", 3, "warning", "tailscale", "network", "peer_alert", "Tailscale secret-peer.ts.net SECRET_TS_TITLE"),
+            ],
+            {
+                "recent": {
+                    "control-panel": "Control action restart_unit (ok)",
+                    "ssh": "ssh ssh_invalid_user (warning)",
+                    "tailscale": "tailscale peer_alert (warning)",
+                },
+                "alerts": {
+                    "control-panel": "Control action restart_unit",
+                    "ssh": "ssh ssh_invalid_user",
+                    "tailscale": "tailscale peer_alert",
+                },
+                "forbidden": (
+                    "SECRET_CTRL_SUM", "SECRET_CTRL_DETAIL", "SECRET_CTRL_TITLE", "secret-target.service",
+                    "BAD_SSH_USER", "SECRET_SSH_DETAIL", "BAD_SSH_ALERT", "100.99.88.77", "2222",
+                    "SECRET_TS_SUM", "SECRET_TS_TITLE", "secret-peer.ts.net", "100.77.88.99",
+                ),
+            },
+        ),
+        (
+            "batch_b",
+            [
+                {
+                    "ts_ms": now - 1, "source": "fail2ban", "category": "security", "action": "ip_banned",
+                    "severity": "critical", "actor": "100.88.77.66",
+                    "summary": "Fail2ban banned 100.88.77.66 SECRET_F2B_SUM",
+                },
+                {
+                    "ts_ms": now - 2, "source": "fs-watcher", "category": "security", "action": "sensitive_modify",
+                    "severity": "warning", "project": "secrets-proj",
+                    "file_path": "/root/projects/secrets-proj/.env",
+                    "summary": "MODIFY /root/projects/secrets-proj/.env SECRET_FS_SUM",
+                    "details": {"secret": "SECRET_FS_DETAIL"},
+                },
+                {
+                    "ts_ms": now - 3, "source": "custom-ctrl", "category": "control", "action": "kill_proc",
+                    "severity": "warning", "status": "denied",
+                    "summary": "custom control killed SECRET_CUSTOM_CTRL_SUM",
+                },
+            ],
+            [
+                ("b-f2b", 1, "critical", "fail2ban", "security", "ip_banned", "Fail2ban 100.88.77.66 SECRET_F2B_TITLE"),
+                ("b-fs", 2, "warning", "fs-watcher", "security", "sensitive_modify", "Sensitive /root/projects/secrets-proj/.env SECRET_FS_TITLE"),
+                ("b-linked", 2, "warning", "custom-watcher", "app", "file_watch", "Linked alert SECRET_LINKED_TITLE"),
+            ],
+            {
+                "recent": {
+                    "fail2ban": "fail2ban ip_banned (critical)",
+                    "fs-watcher": "[sensitive path event metadata only]",
+                    "custom-ctrl": "Control action kill_proc (denied)",
+                },
+                "alerts": {
+                    "fail2ban": "fail2ban ip_banned",
+                    "fs-watcher": "[sensitive path alert metadata only]",
+                    "custom-watcher": "[sensitive path alert metadata only]",
+                },
+                "forbidden": (
+                    "SECRET_F2B_SUM", "SECRET_F2B_TITLE", "100.88.77.66",
+                    "SECRET_FS_SUM", "SECRET_FS_DETAIL", "SECRET_FS_TITLE", ".env",
+                    "SECRET_CUSTOM_CTRL_SUM", "SECRET_LINKED_TITLE",
+                ),
+            },
+        ),
+    ]
+    for name, events, alerts, expect in batches:
+        bdb = db_mod.Database(tmp_path / f"{name}.db")
+        bstore = CeusStore(bdb)
+        for ev in events:
+            bdb.insert_event(ev)
+        with bdb.write() as conn:
+            for gkey, ev_id, sev, src, cat, act, title in alerts:
+                conn.execute(
+                    """
+                    INSERT INTO ceus_alerts (group_key, event_id, severity, status, source, category, action, title, summary, occurrences, first_ts, first_ms, last_ts, last_ms)
+                    VALUES (?, ?, ?, 'active', ?, ?, ?, ?, 'raw', 1, '2027-01-02T07:00:00Z', ?, '2027-01-02T07:10:00Z', ?)
+                    """,
+                    (gkey, ev_id, sev, src, cat, act, title, now - 10_000, now - ev_id),
+                )
+        for summary_only in (True, False):
+            res = _collect_errors_context(bdb, now - 60_000, summary_only=summary_only, detail=not summary_only)
+            assert len(res["recent_warning_critical"]) == 3
+            assert len(res["inbox_alerts"]) == 3
+            for item in res["recent_warning_critical"]:
+                assert item["summary"] == expect["recent"][item["source"]]
+                if summary_only:
+                    assert set(item.keys()) <= {"id", "ts", "severity", "source", "action", "summary"}
+            for alert in res["inbox_alerts"]:
+                assert alert["title"] == expect["alerts"][alert["source"]]
+            blob = json.dumps(res)
+            for forbidden in expect["forbidden"]:
+                assert forbidden not in blob, f"{name} summary_only={summary_only} leaked {forbidden}"
+
+        # Also verify end-to-end overview payload for 'semua aman?' enforces the same safeguards.
+        e2e = build_ceus_turn_payload(
+            prompt="semua aman?",
+            db=bdb,
+            store=bstore,
+            units_fn=lambda: [],
+            projects_fn=lambda d: {"summary": {}, "projects": []},
+            agents_fn=lambda d: {"days": d, "by_agent": [], "by_gateway": [], "by_model": []},
+            telemetry_fn=lambda: {"cpu_percent": 1.0},
+            snapshot_stats_fn=lambda: {},
+            discord_status_fn=None,
+        )
+        for forbidden in expect["forbidden"]:
+            assert forbidden not in e2e["composed_prompt"], f"{name} e2e leaked {forbidden}"

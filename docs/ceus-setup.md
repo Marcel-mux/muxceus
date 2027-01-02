@@ -103,19 +103,22 @@ curl -fsS http://127.0.0.1:8090/api/health
 ## 6. Compaction, privacy, cloud processing & retention
 
 ### Native context auto-compaction vs storage-only compaction
-- **Native context auto-compaction:** Antigravity manages the live model context window automatically inside the resumed session.
-- **Storage compaction (`Compact storage` button):** Calls `agy conversations compact --yes <conversation_id>` after stopping the idle worker process. This compacts **on-disk conversation storage only**; it does not trigger or replace native prompt-context compaction.
+- **Auto-resume & native context auto-compaction:** Chat automatically resumes the existing conversation ID using the active configured model (default `gemini-helium-xhigh`; `gemini-4-hydrogen-xhigh` and CLI overrides remain configurable via `CEUS_HELIUM_CLI_MODEL`, `CEUS_HYDROGEN_CLI_MODEL`, `CEUS_CLI_EFFORT`, and `PUT /api/ceus/model`), and Antigravity manages the live model context window automatically inside the resumed session.
+- **Storage compaction (API only, `POST /api/ceus/compact`):** Calls `agy conversations compact --yes <conversation_id>` after stopping the idle worker process. This compacts **on-disk conversation storage only**; it does not trigger or replace native prompt-context compaction.
 
 ### Cloud processing of redacted context
 When the owner explicitly sends a chat message, Ceus sends:
-1. The sanitized user prompt,
-2. Owner-saved `<owner_memory>` notes, and
-3. A bounded, valid-JSON `<untrusted_muxceus_context>` snapshot (up to 12,000 chars) containing only requested read-only domains.
+1. The sanitized user prompt (preserved verbatim after redaction),
+2. Owner-saved `<owner_memory>` notes (up to 4,000 chars), and
+3. A bounded, valid-JSON `<untrusted_muxceus_context>` snapshot containing only requested read-only domains:
+   - **Routing (ID/EN):** Greetings, thanks, bare `Ceus`/`Muxceus`/`dashboard`, and ambiguous follow-ups skip bulk telemetry fallback (`scope: "none"`). Naming `Ceus`, `Muxceus`, or `dashboard` in an operational question does not auto-attach the help guide; explicit help/guide requests still include it. General `status`/`kondisi` queries load a compact health overview (`mode: "overview"`). Specific RAM/host, token, and error requests stay focused (error queries do not auto-attach services unless service or outage terms appear). Explicit `#<id>`, selected events, and `context_scope` remain authoritative.
+   - **Snapshot budgets:** Ordinary single-domain and health-overview queries use a **4,000-char** JSON budget; explicit detail requests, `#<id>`/selected-event investigations, and multi-domain investigations retain up to **12,000 chars**. Null/empty optional fields are omitted to preserve useful counts, IDs, and truncation indicators (`partial`, `truncated`, `omitted_counts`) inside valid JSON.
+   - **Response rules:** The concise system preamble preserves read-only, privacy, untrusted-data, memory, `#<id>` citation, and user-language rules while requiring direct answers that separate facts from inference, clarify ambiguous requests, and never treat missing, partial, truncated, or stale data as current.
 
-All values are secret-redacted before transmission, sensitive file paths are reduced to metadata only, arbitrary `details_json` keys (including prompts, titles, notes, params, and targets) are dropped via a strict allowlist, and Devices/SSH and control-audit summaries omit IPs, ports, DNS names, raw commands, params, targets, and command details. Ceus host context never reads Discord bot tokens. Because `agy` runs against Google Antigravity's cloud models (`gemini-helium-xhigh` / `gemini-4-hydrogen-xhigh`), the redacted prompt and context are processed in the cloud for that turn.
+All values are secret-redacted before transmission, sensitive file paths are reduced to metadata only, arbitrary `details_json` keys (including prompts, titles, notes, params, and targets) are dropped via a strict allowlist, and Devices/SSH and control-audit summaries omit IPs, ports, DNS names, raw commands, params, targets, and command details. Ceus host context never reads Discord bot tokens and skips Discord status lookup unless Discord is requested. Because `agy` runs against Google Antigravity's cloud models (`gemini-helium-xhigh` / `gemini-4-hydrogen-xhigh`), the redacted prompt and context are processed in the cloud for that turn.
 
 ### History retention
-Ceus tables (`ceus_state`, `ceus_messages`, `ceus_memory`, `ceus_alerts`) live in `muxceus.db` and are **not** pruned automatically by `db.prune()` (which only prunes `events`, `file_changes`, `gateway_samples`, expired `sessions`, and old `snapshots`). Chat history persists until cleared via **New** (`clear_messages: true`) or manual DB cleanup; owner memory notes persist until edited or deleted.
+Ceus tables (`ceus_state`, `ceus_messages`, `ceus_memory`, `ceus_alerts`) live in `muxceus.db` and are **not** pruned automatically by `db.prune()` (which only prunes `events`, `file_changes`, `gateway_samples`, expired `sessions`, and old `snapshots`). Chat history persists until cleared via `POST /api/ceus/reset` (`clear_messages: true`) or manual DB cleanup; owner memory notes persist until edited or deleted.
 
 ## 7. Verification & test limits
 

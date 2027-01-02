@@ -1,21 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  Bell, Brain, CheckCheck, MessageSquare, Minimize2, Plus, RotateCcw,
-  Send, Square, Trash2, TriangleAlert, X,
+  Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bell, CheckCheck, ChartNoAxesColumn,
+  CircleAlert, Square, SquarePen, X,
 } from "lucide-react";
 import { apiFetch, errorMessage, SESSION_ENDED } from "../api";
-import { CeusMark } from "./CeusMark";
-import { fmtNum, fmtTime } from "./ui";
+import { CeusMark, type Expression } from "./CeusMark";
+import { CeusReply } from "./CeusReply";
+import { fmtTime } from "./ui";
 import type {
   CeusAlert,
-  CeusMemoryBudget,
-  CeusMemoryItem,
   CeusMessage,
   CeusStatusResponse,
 } from "../types";
 import "./ceus.css";
 
-type CeusTab = "chat" | "alerts" | "memory";
+type CeusTab = "chat" | "alerts";
 
 const MAX_ALERT_LIST = 80;
 
@@ -30,30 +29,11 @@ interface ToastEntry {
   ts: string;
 }
 
-const DEFAULT_MODELS = [
-  { id: "gemini-helium-xhigh", label: "Helium Extra", description: "Default high-reasoning model." },
-  { id: "gemini-4-hydrogen-xhigh", label: "Hydrogen Extra", description: "Alternative high-reasoning model." },
-];
-
 const QUICK_PROMPTS = [
-  "Summarize recent errors and service health",
-  "How are tokens and host resources trending in the last 24h?",
-  "Which projects changed recently?",
-];
-
-const TIMEFRAMES = [
-  { value: "", label: "Auto" },
-  { value: "1", label: "1h" },
-  { value: "6", label: "6h" },
-  { value: "24", label: "24h" },
-  { value: "168", label: "7d" },
-  { value: "720", label: "30d" },
-];
-
-function modelLabel(models: { id: string; label: string }[], id?: string | null) {
-  if (!id) return "";
-  return models.find(m => m.id === id)?.label ?? id;
-}
+  [Activity, "How’s my server doing?", "Check my server CPU, RAM, disk and service health."],
+  [CircleAlert, "Check recent errors", "Summarize errors and alerts from the last 24 hours."],
+  [ChartNoAxesColumn, "Show token usage", "Which agents used the most tokens this week?"],
+] as const;
 
 function parseSseFrames(buffer: string): { frames: { event: string; data: string }[]; rest: string } {
   const chunks = buffer.split("\n\n");
@@ -78,8 +58,10 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
   const [status, setStatus] = useState<CeusStatusResponse | null>(null);
   const [statusError, setStatusError] = useState("");
   const [messages, setMessages] = useState<CeusMessage[]>([]);
-  const [selectedModel, setSelectedModel] = useState("gemini-helium-xhigh");
-  const [timeframe, setTimeframe] = useState("");
+  const [hovered, setHovered] = useState(false);
+  const [greeting, setGreeting] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [pending, setPending] = useState("");
   const [attachedEvent, setAttachedEvent] = useState<{ id: number; label: string } | null>(null);
   const [draft, setDraft] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -94,18 +76,12 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
   const [alertsError, setAlertsError] = useState("");
   const [toasts, setToasts] = useState<ToastEntry[]>([]);
 
-  const [memory, setMemory] = useState<CeusMemoryItem[]>([]);
-  const [memoryBudget, setMemoryBudget] = useState<CeusMemoryBudget | null>(null);
-  const [memoryDraft, setMemoryDraft] = useState("");
-  const [memoryCat, setMemoryCat] = useState<"note" | "preference">("note");
-  const [editingMemId, setEditingMemId] = useState<number | null>(null);
-  const [editingMemText, setEditingMemText] = useState("");
-  const [memoryError, setMemoryError] = useState("");
-
   const fabRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
+  const stickToEnd = useRef(true);
+  const historyVersion = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const includeDismissedRef = useRef(false);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
@@ -158,38 +134,30 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
   }, []);
 
   const loadStatusAndHistory = useCallback(async () => {
+    if (abortRef.current) return;
+    const version = ++historyVersion.current;
     try {
       const [st, hist] = await Promise.all([
         apiFetch<CeusStatusResponse>("/api/ceus/status"),
         apiFetch<{ state: CeusStatusResponse["state"]; messages: CeusMessage[] }>("/api/ceus/history?limit=120"),
       ]);
+      if (historyVersion.current !== version) return;
       setStatus(st);
-      setSelectedModel(st.state.selected_model || st.default_model);
       setMessages(hist.messages);
       setUnreadCount(st.unread_alerts);
       setStatusError("");
     } catch (err) {
-      setStatusError(errorMessage(err));
+      if (historyVersion.current === version) setStatusError(errorMessage(err));
     }
   }, []);
 
-  const loadMemory = useCallback(async () => {
-    try {
-      const data = await apiFetch<{ items: CeusMemoryItem[]; budget: CeusMemoryBudget }>("/api/ceus/memory");
-      setMemory(data.items);
-      setMemoryBudget(data.budget);
-      setMemoryError("");
-    } catch (err) {
-      setMemoryError(errorMessage(err));
-    }
-  }, []);
-
-  // Load initial read-only state once on mount.
+  // Never preload the conversation until the owner opens the assistant.
   useEffect(() => {
-    loadStatusAndHistory();
-    loadAlerts(false);
-    loadMemory();
-  }, [loadStatusAndHistory, loadAlerts, loadMemory]);
+    if (!open) return;
+    setGreeting(true);
+    const timer = window.setTimeout(() => setGreeting(false), 1900);
+    return () => window.clearTimeout(timer);
+  }, [open]);
 
   // Abort active chat stream and clear toast timers strictly on unmount (logout).
   useEffect(() => {
@@ -262,24 +230,33 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
     if (!open && dialog.open) dialog.close();
   }, [open]);
 
-  useEffect(() => {
-    if (open && tab === "chat") {
-      messagesEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-    }
-  }, [open, tab, messages.length, streamText]);
+  useLayoutEffect(() => {
+    const log = logRef.current;
+    if (log && stickToEnd.current) log.scrollTop = messages.length || streaming ? log.scrollHeight : 0;
+  }, [open, tab, messages, streamText, pending]);
+
+  useLayoutEffect(() => {
+    const input = composerRef.current;
+    if (!input || !open) return;
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+  }, [open, tab, draft]);
 
   const closePanel = useCallback(() => {
     setOpen(false);
+    setFocused(false);
+    setHovered(false);
     setConfirmReset(false);
     window.setTimeout(() => fabRef.current?.focus(), 0);
   }, []);
 
-  function openPanel(nextTab?: CeusTab) {
-    if (nextTab) setTab(nextTab);
+  function openPanel(nextTab: CeusTab = "chat") {
+    stickToEnd.current = true;
+    setTab(nextTab);
+    setFocused(false);
     setOpen(true);
     loadStatusAndHistory();
     loadAlerts();
-    loadMemory();
   }
 
   function investigate(opts: { eventId: number | null; title: string; alertId?: number | null }) {
@@ -288,8 +265,9 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
         .then(() => loadAlerts())
         .catch(() => {});
     }
-    setTab("chat");
-    setOpen(true);
+    if (!open) openPanel();
+    else setTab("chat");
+    setToasts(prev => prev.filter(t => t.alertId !== opts.alertId));
     if (opts.eventId) {
       setAttachedEvent({ id: opts.eventId, label: `Event #${opts.eventId}` });
       setDraft(`Investigate event #${opts.eventId}: ${opts.title}`);
@@ -312,23 +290,17 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
     }
   }
 
-  async function handleModelChange(nextModel: string) {
-    setSelectedModel(nextModel);
-    setChatError("");
-    try {
-      await apiFetch("/api/ceus/model", { method: "PUT", body: JSON.stringify({ model: nextModel }) });
-    } catch (err) {
-      setChatError(errorMessage(err));
-    }
-  }
-
   async function sendMessage(overridePrompt?: string) {
     const prompt = (overridePrompt ?? draft).trim();
-    if (!prompt || streaming) return;
+    if (!prompt || streaming || actionBusy || confirmReset || unavailable) return;
+    historyVersion.current++;
+    stickToEnd.current = true;
+    setPending(prompt);
     setChatError("");
     setStreaming(true);
     setStreamText("");
     if (overridePrompt === undefined) setDraft("");
+    let accepted = false;
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -345,9 +317,7 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
         },
         body: JSON.stringify({
           message: prompt,
-          model: selectedModel,
           selected_event_id: attachedEvent?.id ?? null,
-          timeframe_hours: timeframe ? Number(timeframe) : null,
         }),
       });
       if (response.status === 401) {
@@ -377,7 +347,9 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
           } catch {
             continue;
           }
+          if (payload.user_message || frame.event === "done") accepted = true;
           if (frame.event === "start" && payload.user_message) {
+            setPending("");
             const um = payload.user_message as CeusMessage;
             setMessages(prev => prev.some(m => m.id === um.id) ? prev : [...prev, um]);
             setAttachedEvent(null);
@@ -392,7 +364,7 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
               const am = payload.assistant_message as CeusMessage;
               setMessages(prev => prev.some(m => m.id === am.id) ? prev : [...prev, am]);
             }
-            setChatError(typeof payload.message === "string" ? payload.message : "Ceus could not complete the request.");
+            if (!payload.assistant_message) setChatError(typeof payload.message === "string" ? payload.message : "Ceus could not complete the request.");
             receivedDone = true;
           } else if (frame.event === "done") {
             if (payload.assistant_message) {
@@ -409,22 +381,11 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
     } catch (err) {
       if (!controller.signal.aborted) setChatError(errorMessage(err));
     } finally {
+      if (!accepted && !controller.signal.aborted && !overridePrompt) setDraft(current => current || prompt);
       abortRef.current = null;
+      setPending("");
       setStreaming(false);
       setStreamText("");
-    }
-  }
-
-  async function compactConversation() {
-    setActionBusy(true);
-    setChatError("");
-    try {
-      await apiFetch("/api/ceus/compact", { method: "POST" });
-      await loadStatusAndHistory();
-    } catch (err) {
-      setChatError(errorMessage(err));
-    } finally {
-      setActionBusy(false);
     }
   }
 
@@ -434,6 +395,8 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
     try {
       await apiFetch("/api/ceus/reset", { method: "POST", body: JSON.stringify({ clear_messages: true }) });
       setMessages([]);
+      setDraft("");
+      stickToEnd.current = true;
       setConfirmReset(false);
       setAttachedEvent(null);
       await loadStatusAndHistory();
@@ -441,51 +404,6 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
       setChatError(errorMessage(err));
     } finally {
       setActionBusy(false);
-    }
-  }
-
-  async function saveMemory(e: React.FormEvent) {
-    e.preventDefault();
-    if (!memoryDraft.trim()) return;
-    setMemoryError("");
-    try {
-      const res = await apiFetch<{ item: CeusMemoryItem; budget: CeusMemoryBudget }>("/api/ceus/memory", {
-        method: "POST",
-        body: JSON.stringify({ content: memoryDraft.trim(), category: memoryCat }),
-      });
-      setMemory(prev => [...prev, res.item]);
-      setMemoryBudget(res.budget);
-      setMemoryDraft("");
-    } catch (err) {
-      setMemoryError(errorMessage(err));
-    }
-  }
-
-  async function updateMemory(item: CeusMemoryItem) {
-    if (!editingMemText.trim()) return;
-    setMemoryError("");
-    try {
-      const res = await apiFetch<{ item: CeusMemoryItem; budget: CeusMemoryBudget }>(`/api/ceus/memory/${item.id}`, {
-        method: "PUT",
-        body: JSON.stringify({ content: editingMemText.trim(), category: item.category }),
-      });
-      setMemory(prev => prev.map(m => m.id === item.id ? res.item : m));
-      setMemoryBudget(res.budget);
-      setEditingMemId(null);
-      setEditingMemText("");
-    } catch (err) {
-      setMemoryError(errorMessage(err));
-    }
-  }
-
-  async function deleteMemory(id: number) {
-    setMemoryError("");
-    try {
-      const res = await apiFetch<{ budget: CeusMemoryBudget }>(`/api/ceus/memory/${id}`, { method: "DELETE" });
-      setMemory(prev => prev.filter(m => m.id !== id));
-      setMemoryBudget(res.budget);
-    } catch (err) {
-      setMemoryError(errorMessage(err));
     }
   }
 
@@ -499,18 +417,21 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
     }
   }
 
-  const models = status?.models?.length ? status.models : DEFAULT_MODELS;
   const worker = status?.worker;
   const workerUnavailable = Boolean(status && (!status.enabled || !worker?.available));
-  const hasCriticalToast = toasts.some(t => t.severity === "critical");
-  const statusDot = streaming
-    ? "dot-amber"
-    : worker?.available ? "dot-green" : "dot-red";
-  const statusText = streaming
-    ? "Answering…"
-    : !status ? "Checking…"
-    : !status.enabled ? "Disabled"
-    : worker?.available ? "Ready" : "Offline";
+  const unavailable = !status || workerUnavailable || !!statusError;
+  const critical = toasts.some(t => t.severity === "critical");
+  const showWelcome = !messages.length && !streaming && !attachedEvent && !!status;
+  const replying = streamText ? "talking" : "thinking";
+  const mood: Expression = streaming ? replying : statusError || workerUnavailable ? "asleep"
+    : chatError || messages.at(-1)?.status === "error" ? "concerned"
+    : focused || draft ? "listening" : greeting ? "happy" : "idle";
+  const launcherMood: Expression = critical ? "concerned" : streaming ? replying
+    : hovered || toasts[0]?.severity === "recovery" ? "happy"
+    : toasts.length ? "concerned" : workerUnavailable ? "asleep" : "idle";
+  const statusText = streaming ? (streamText ? "Replying…" : "Thinking…")
+    : statusError || workerUnavailable ? "Offline" : !status ? "Connecting…" : "Online";
+  const hasChat = messages.length > 0 || !!status?.state.conversation_id;
 
   return (
     <>
@@ -542,7 +463,7 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
               }}
             >
               <div className="ceus-toast-head">
-                <TriangleAlert size={15} aria-hidden="true" />
+                <CeusMark mood={toast.severity === "recovery" ? "happy" : "concerned"} />
                 <strong>{toast.title}</strong>
                 {toast.occurrences > 1 && <span className="badge badge-slate">{toast.occurrences}×</span>}
                 <button
@@ -576,14 +497,16 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
         ref={fabRef}
         type="button"
         className="ceus-fab"
-        data-critical={hasCriticalToast ? "true" : undefined}
+        data-critical={critical ? "true" : undefined}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={unreadCount > 0 ? `Open Ceus assistant (${unreadCount} unread alerts)` : "Open Ceus assistant"}
+        title="Ask Ceus"
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
         onClick={() => openPanel()}
       >
-        <CeusMark size={24} />
-        <span className="ceus-fab-label">Ceus</span>
+        <CeusMark mood={launcherMood} track={!open} />
         {unreadCount > 0 && <span className="ceus-fab-badge" aria-hidden="true">{unreadCount > 99 ? "99+" : unreadCount}</span>}
       </button>
 
@@ -596,149 +519,76 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
       >
         <div className="ceus-shell">
           <header className="ceus-header">
-            <span className="ceus-brand-pill"><CeusMark size={20} /></span>
+            {tab === "alerts" ? (
+              <button type="button" className="icon-btn" onClick={() => setTab("chat")} aria-label="Back to chat">
+                <ArrowLeft size={19} />
+              </button>
+            ) : <CeusMark mood={mood} />}
             <div className="ceus-title-wrap">
-              <h2>Ceus</h2>
-              <span className="ceus-subtitle">
-                <span className={`dot ${statusDot}`} aria-hidden="true" />
-                {statusText} · Read-only
-              </span>
+              <h2>{tab === "chat" ? "Ceus" : "Alerts"}</h2>
+              {tab === "chat" && <span className="ceus-subtitle">
+                <span className={`dot ${unavailable ? "dot-amber" : "dot-green"}`} />
+                {statusText}
+              </span>}
             </div>
-            <button type="button" className="icon-btn" aria-label="Close Ceus" onClick={closePanel}>
-              <X size={18} aria-hidden="true" />
-            </button>
+            {tab === "chat" && <>
+              {hasChat && <button type="button" className="icon-btn" title="New chat" aria-label="New chat"
+                disabled={streaming || actionBusy} onClick={() => setConfirmReset(true)}><SquarePen size={17}/></button>}
+              <button type="button" className="icon-btn ceus-bell" title="Alerts"
+                aria-label={unreadCount ? `Alerts (${unreadCount} unread)` : "Alerts"}
+                onClick={() => { setConfirmReset(false); setFocused(false); setTab("alerts"); loadAlerts(); }}>
+                <Bell size={18}/>{unreadCount > 0 && <span className="ceus-count">{unreadCount > 99 ? "99+" : unreadCount}</span>}
+              </button>
+            </>}
+            <button type="button" className="icon-btn" aria-label="Close Ceus" onClick={closePanel}><X size={20}/></button>
           </header>
 
-          <div className="ceus-tabs" role="tablist" aria-label="Ceus sections">
-            <button
-              type="button"
-              role="tab"
-              className="ceus-tab"
-              aria-selected={tab === "chat"}
-              onClick={() => setTab("chat")}
-            >
-              <MessageSquare size={15} aria-hidden="true" />Chat
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="ceus-tab"
-              aria-selected={tab === "alerts"}
-              onClick={() => { setTab("alerts"); loadAlerts(); }}
-            >
-              <Bell size={15} aria-hidden="true" />Alerts
-              {unreadCount > 0 && <span className="ceus-tab-count">{unreadCount > 99 ? "99+" : unreadCount}</span>}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="ceus-tab"
-              aria-selected={tab === "memory"}
-              onClick={() => { setTab("memory"); loadMemory(); }}
-            >
-              <Brain size={15} aria-hidden="true" />Memory
-            </button>
-          </div>
-
           {tab === "chat" && (
-            <div className="ceus-body" role="tabpanel" aria-label="Chat">
-              <div className="ceus-controls-bar">
-                <label className="sr-only" htmlFor="ceus-model">Model</label>
-                <select
-                  id="ceus-model"
-                  className="select"
-                  value={selectedModel}
-                  disabled={streaming}
-                  onChange={e => handleModelChange(e.target.value)}
-                >
-                  {models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
-                </select>
-                <label className="sr-only" htmlFor="ceus-timeframe">Timeframe</label>
-                <select
-                  id="ceus-timeframe"
-                  className="select ceus-tf"
-                  value={timeframe}
-                  disabled={streaming}
-                  onChange={e => setTimeframe(e.target.value)}
-                >
-                  {TIMEFRAMES.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
-                </select>
-              </div>
-
+            <div className="ceus-body">
               {statusError && (
                 <div className="ceus-banner is-error" role="alert">Could not reach Ceus API: {statusError}</div>
               )}
-              {workerUnavailable && (
+              {workerUnavailable && !statusError && (
                 <div className="ceus-banner is-warn" role="status">
                   {worker?.reason || "Ceus worker is offline. Alerts and history remain available."}
                 </div>
               )}
-              {attachedEvent && (
-                <div className="ceus-context-chip">
-                  <span>Attached: {attachedEvent.label}</span>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    aria-label="Remove attached event"
-                    onClick={() => setAttachedEvent(null)}
-                  >
-                    <X size={14} aria-hidden="true" />
-                  </button>
-                </div>
-              )}
-
-              <div className="ceus-messages" role="log" aria-live="polite" aria-label="Ceus conversation">
-                {messages.length === 0 && !streaming && (
+              <div className="ceus-messages" ref={logRef} role="log" aria-live="polite" aria-label="Ceus conversation"
+                onScroll={e => {
+                  const el = e.currentTarget;
+                  stickToEnd.current = el.scrollHeight - el.clientHeight - el.scrollTop < 50;
+                }}>
+                {showWelcome && (
                   <div className="ceus-welcome">
-                    <span className="ceus-brand-pill"><CeusMark size={22} /></span>
-                    <h3>Ask Ceus about {hostLabel}</h3>
-                    <p>Private read-only assistant. Answers in your language with live redacted telemetry and event IDs.</p>
+                    <div className="ceus-stage">
+                      <CeusMark mood={mood} track={open}/>
+                    </div>
+                    <h3>Hey, I’m Ceus.</h3>
+                    <p>What can I check on {hostLabel}?</p>
                     <div className="ceus-prompts">
-                      {QUICK_PROMPTS.map(p => (
-                        <button
-                          key={p}
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={workerUnavailable}
-                          onClick={() => sendMessage(p)}
-                        >
-                          {p}
+                      {QUICK_PROMPTS.map(([Icon, label, question]) => (
+                        <button key={label} type="button" disabled={unavailable} onClick={() => sendMessage(question)}>
+                          <Icon size={17} aria-hidden="true" />{label}<ArrowUpRight size={16} aria-hidden="true" />
                         </button>
                       ))}
                     </div>
                   </div>
                 )}
-
                 {messages.map(msg => (
-                  <article
-                    key={msg.id}
-                    className={`ceus-msg ${msg.role === "user" ? "is-user" : "is-assistant"}${msg.status === "error" ? " is-error" : ""}`}
-                  >
-                    <div>{msg.content}</div>
-                    <div className="ceus-msg-meta">
-                      <span>{msg.role === "user" ? "You" : "Ceus"}</span>
-                      <span>{fmtTime(msg.created_ts)}</span>
-                      {msg.role === "assistant" && msg.actual_model && <span>{modelLabel(models, msg.model) || msg.actual_model}</span>}
-                      {msg.role === "assistant" && (msg.input_tokens != null || msg.output_tokens != null) && (
-                        <span>
-                          {fmtNum((msg.input_tokens ?? 0) + (msg.cached_input_tokens ?? 0) + (msg.output_tokens ?? 0))} tok
-                        </span>
-                      )}
-                      {msg.status === "truncated" && <span className="badge badge-amber">Truncated</span>}
-                      {msg.status === "cancelled" && <span className="badge badge-slate">Cancelled</span>}
-                      {msg.cited_event_ids?.slice(0, 4).map(eid => (
-                        <span key={eid} className="ceus-cite">#{eid}</span>
-                      ))}
+                  <article key={msg.id} className={`ceus-msg is-${msg.role}${msg.status === "error" ? " is-error" : ""}`}>
+                    <span className="sr-only">{msg.role === "user" ? "You" : "Ceus"}</span>
+                    <div className="ceus-text" title={fmtTime(msg.created_ts)}>
+                      {msg.role === "user" ? msg.content : <CeusReply text={msg.content} />}
                     </div>
+                    {msg.status === "truncated" && <small>Truncated</small>}
+                    {msg.status === "cancelled" && <small>Cancelled</small>}
                   </article>
                 ))}
-
-                {streaming && (
-                  <article className="ceus-msg is-assistant">
-                    <div>{streamText || "Thinking…"}<span className="ceus-streaming-dot" aria-hidden="true" /></div>
-                  </article>
-                )}
-                <div ref={messagesEndRef} />
+                {pending && <article className="ceus-msg is-user"><div className="ceus-text">{pending}</div></article>}
+                {streaming && <article className="ceus-msg is-assistant">
+                  {streamText ? <div className="ceus-text is-streaming">{streamText}</div> :
+                    <div className="ceus-thinking"><CeusMark mood="thinking"/>Checking…</div>}
+                </article>}
               </div>
 
               {chatError && <div className="ceus-banner is-error" role="alert">{chatError}</div>}
@@ -759,72 +609,42 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
                 className="ceus-composer"
                 onSubmit={e => { e.preventDefault(); sendMessage(); }}
               >
+                {attachedEvent && (
+                  <div className="ceus-context-chip">
+                    <span>Attached: {attachedEvent.label}</span>
+                    <button type="button" className="icon-btn" aria-label="Remove attached event" onClick={() => setAttachedEvent(null)}>
+                      <X size={14} />
+                    </button>
+                  </div>
+                )}
                 <div className="ceus-composer-row">
-                  <label className="sr-only" htmlFor="ceus-input">Message Ceus</label>
-                  <textarea
-                    ref={composerRef}
-                    id="ceus-input"
-                    className="textarea"
-                    rows={2}
-                    maxLength={8000}
-                    placeholder={workerUnavailable ? "Ceus worker offline — messages require muxceus-ceus.service" : "Ask about events, services, files, or tokens…"}
-                    value={draft}
+                  <textarea ref={composerRef} id="ceus-input" aria-label="Message Ceus"
+                    rows={1} maxLength={8000} placeholder="Ask Ceus…" value={draft}
+                    onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
                     onChange={e => setDraft(e.target.value)}
                     onKeyDown={e => {
-                      if (e.key === "Enter" && !e.shiftKey) {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault();
                         sendMessage();
                       }
                     }}
                   />
                   {streaming ? (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      aria-label="Stop response"
-                      onClick={() => abortRef.current?.abort()}
-                    >
-                      <Square size={15} aria-hidden="true" />Stop
+                    <button type="button" className="ceus-send" aria-label="Stop response" onClick={() => abortRef.current?.abort()}>
+                      <Square size={15} fill="currentColor" />
                     </button>
                   ) : (
-                    <button
-                      type="submit"
-                      className="btn btn-primary"
-                      aria-label="Send message"
-                      disabled={!draft.trim() || actionBusy}
-                    >
-                      <Send size={15} aria-hidden="true" />Send
+                    <button type="submit" className="ceus-send" aria-label="Send message" disabled={!draft.trim() || actionBusy || confirmReset || unavailable}>
+                      <ArrowUp size={20} strokeWidth={2.5} />
                     </button>
                   )}
-                </div>
-                <div className="ceus-composer-foot">
-                  <span>Enter to send · Shift+Enter newline</span>
-                  <div className="ceus-composer-tools">
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="Compact on-disk conversation storage (separate from native context auto-compaction)"
-                      disabled={streaming || actionBusy || !status?.state.conversation_id || workerUnavailable}
-                      onClick={compactConversation}
-                    >
-                      <Minimize2 size={13} aria-hidden="true" />Compact storage
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={streaming || actionBusy || (messages.length === 0 && !status?.state.conversation_id)}
-                      onClick={() => setConfirmReset(true)}
-                    >
-                      <RotateCcw size={13} aria-hidden="true" />New
-                    </button>
-                  </div>
                 </div>
               </form>
             </div>
           )}
 
           {tab === "alerts" && (
-            <div className="ceus-pane-scroll" role="tabpanel" aria-label="Alerts">
+            <div className="ceus-pane-scroll" role="region" aria-label="Alerts">
               <div className="ceus-pane-toolbar">
                 <label className="check">
                   <input
@@ -860,10 +680,10 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
               </div>
               {alertsError && <div className="ceus-banner is-error" role="alert">{alertsError}</div>}
               {alerts.length === 0 ? (
-                <div className="ceus-welcome">
-                  <Bell size={24} aria-hidden="true" />
+                <div className="ceus-empty">
+                  <CeusMark mood="happy" />
                   <h3>Inbox is clear</h3>
-                  <p>Grouped warnings, critical failures, and recoveries appear here automatically—even when Ceus CLI is offline.</p>
+                  <p>New alerts and recoveries will appear here.</p>
                 </div>
               ) : alerts.map(alert => (
                 <article
@@ -905,94 +725,6 @@ export function CeusPanel({ hostLabel = "this host" }: { hostLabel?: string }) {
             </div>
           )}
 
-          {tab === "memory" && (
-            <div className="ceus-pane-scroll" role="tabpanel" aria-label="Memory">
-              <div className="ceus-budget">
-                <span>Persistent owner notes (redacted)</span>
-                <span>{memoryBudget ? `${memoryBudget.count}/${memoryBudget.max_count} · ${memoryBudget.chars}/${memoryBudget.max_chars}` : "–"}</span>
-              </div>
-              {memoryError && <div className="ceus-banner is-error" role="alert">{memoryError}</div>}
-              <form className="ceus-memory-form" onSubmit={saveMemory}>
-                <div className="actions">
-                  <label className="sr-only" htmlFor="ceus-mem-cat">Category</label>
-                  <select
-                    id="ceus-mem-cat"
-                    className="select"
-                    value={memoryCat}
-                    onChange={e => setMemoryCat(e.target.value as "note" | "preference")}
-                  >
-                    <option value="note">Note</option>
-                    <option value="preference">Preference</option>
-                  </select>
-                </div>
-                <label className="sr-only" htmlFor="ceus-mem-input">Memory note</label>
-                <textarea
-                  id="ceus-mem-input"
-                  className="textarea"
-                  maxLength={400}
-                  placeholder="Add a note or preference for Ceus (no secrets)…"
-                  value={memoryDraft}
-                  onChange={e => setMemoryDraft(e.target.value)}
-                />
-                <div className="actions">
-                  <button type="submit" className="btn btn-sm btn-primary" disabled={!memoryDraft.trim()}>
-                    <Plus size={14} aria-hidden="true" />Save note
-                  </button>
-                </div>
-              </form>
-
-              {memory.length === 0 ? (
-                <div className="ceus-welcome">
-                  <Brain size={24} aria-hidden="true" />
-                  <h3>No saved notes</h3>
-                  <p>Save owner preferences or recurring host context. Notes never grant tool access.</p>
-                </div>
-              ) : memory.map(item => (
-                <article key={item.id} className="ceus-item">
-                  <div className="ceus-item-head">
-                    <span className="badge badge-slate">{item.category}</span>
-                    <span className="dim mono">{fmtTime(item.updated_ts)}</span>
-                  </div>
-                  {editingMemId === item.id ? (
-                    <>
-                      <textarea
-                        className="textarea"
-                        aria-label="Edit memory note"
-                        maxLength={400}
-                        value={editingMemText}
-                        onChange={e => setEditingMemText(e.target.value)}
-                      />
-                      <div className="actions">
-                        <button type="button" className="btn btn-sm btn-primary" onClick={() => updateMemory(item)}>Save</button>
-                        <button type="button" className="btn btn-sm" onClick={() => setEditingMemId(null)}>Cancel</button>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <p>{item.content}</p>
-                      <div className="actions">
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => { setEditingMemId(item.id); setEditingMemText(item.content); }}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          aria-label={`Delete memory note ${item.id}`}
-                          onClick={() => deleteMemory(item.id)}
-                        >
-                          <Trash2 size={13} aria-hidden="true" />Delete
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </article>
-              ))}
-            </div>
-          )}
         </div>
       </dialog>
     </>

@@ -3,12 +3,21 @@ export function Brand({ markOnly = false }: { markOnly?: boolean }) {
   return (
     <svg className="brand" role="img" aria-label="Muxceus" viewBox={markOnly ? "0 0 191 178" : "0 0 1210 178"} fill="currentColor">
       <g fill="var(--accent)">
-        <path className="mark-left" d="M51 0 87 36 67 57 51 41 30 62V116L51 137 67 121 87 142 51 178 0 130V48Z" />
-        <path className="mark-right" d="M140 0 104 36 124 57 140 41 161 62V116L140 137 124 121 104 142 140 178 191 130V48Z" />
-        <path className="mark-core" fillRule="evenodd" d="M95.5 51 133.5 89 95.5 127 57.5 89ZM95.5 75 81.5 89 95.5 103 109.5 89Z" />
+        <Crosshair />
       </g>
       {!markOnly && <Lettering />}
     </svg>
+  );
+}
+
+// Shared outlines keep the wordmark and Ceus aligned at any size.
+export function Crosshair() {
+  return (
+    <>
+      <path className="mark-left" d="M51 0 87 36 67 57 51 41 30 62V116L51 137 67 121 87 142 51 178 0 130V48Z" />
+      <path className="mark-right" d="M140 0 104 36 124 57 140 41 161 62V116L140 137 124 121 104 142 140 178 191 130V48Z" />
+      <path className="mark-core" fillRule="evenodd" d="M95.5 51 133.5 89 95.5 127 57.5 89ZM95.5 75 81.5 89 95.5 103 109.5 89Z" />
+    </>
   );
 }
 

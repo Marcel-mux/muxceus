@@ -691,6 +691,8 @@ dialog::backdrop {
     transition: transform 300ms cubic-bezier(.22, 1, .36, 1),
       display 300ms allow-discrete, overlay 300ms allow-discrete;
   }
+  /* Finish sliding before the browser removes the dialog from the top layer. */
+  .drawer:not([open]) { transition-duration: 220ms, 320ms, 320ms; }
   .drawer[open] { transform: translateX(0); }
   .drawer::backdrop {
     opacity: 0;

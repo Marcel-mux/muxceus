@@ -31,13 +31,24 @@ test("Ceus floating launcher, drawer keyboard focus, theme contrast, and reduced
   await mountConsole(page);
   const fab = page.getByRole("button", { name: /Open Ceus assistant/ });
   await expect(fab).toBeVisible();
-  await expect(fab).toHaveCSS("background-color", "rgb(180, 255, 85)");
+  await expect(fab.locator(".ceus-float")).toHaveCSS("animation-name", "none");
+  const brand = page.locator(".app-shell > .sidebar .brand");
+  for (const part of [".mark-left", ".mark-right", ".mark-core"]) {
+    await expect(fab.locator(part)).toHaveAttribute("d", await brand.locator(part).getAttribute("d"));
+  }
+  const brandColor = () => brand.locator(".mark-left").evaluate(el => getComputedStyle(el).fill);
+  await expect(fab.locator(".mark-left")).toHaveCSS("fill", await brandColor());
+  await fab.hover();
+  await expect(fab.locator(".ceus-bot")).toHaveAttribute("data-mood", "happy");
 
   await fab.click();
   const dialog = page.getByRole("dialog", { name: "Ceus private assistant" });
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByRole("combobox").first()).toHaveValue("gemini-helium-xhigh");
-  await expect(dialog.getByRole("option", { name: "Hydrogen Extra" })).toHaveCount(1);
+  await expect(dialog.getByRole("combobox")).toHaveCount(0);
+  await expect(dialog.getByText("Memory", {exact:true})).toHaveCount(0);
+  await expect(dialog.locator(".ceus-prompts button")).toHaveCount(3);
+  await dialog.getByLabel("Message Ceus").focus();
+  await expect(dialog.locator(".ceus-stage .ceus-bot")).toHaveAttribute("data-mood", "listening");
 
   const darkAxe = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa"]).analyze();
   expect(darkAxe.violations.map(v => [v.id, v.nodes.map(n => n.target)])).toEqual([]);
@@ -47,18 +58,19 @@ test("Ceus floating launcher, drawer keyboard focus, theme contrast, and reduced
   await expect(fab).toBeFocused();
 
   await page.getByRole("button", { name: "Switch to light mode" }).click();
-  await expect(fab).toHaveCSS("background-color", "rgb(52, 122, 22)");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(fab.locator(".mark-left")).toHaveCSS("fill", await brandColor());
   await fab.click();
   const lightAxe = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa"]).analyze();
   expect(lightAxe.violations.map(v => [v.id, v.nodes.map(n => n.target)])).toEqual([]);
 });
 
-test("Ceus streams replies, switches models, saves memory, handles offline worker, and clears state on logout", async ({ page }) => {
+test("Ceus streams replies, resumes history without model or memory controls, handles offline worker, and clears state on logout", async ({ page }) => {
   const messages = [];
-  const memory = [];
+  let chatBody;
   let offline = false;
 
-  await mountConsole(page, {
+  const requests = await mountConsole(page, {
     override: async ({ key, method, req, result }) => {
       if (key === "ceus/status") {
         return {
@@ -71,12 +83,9 @@ test("Ceus streams replies, switches models, saves memory, handles offline worke
         };
       }
       if (key === "ceus/history") return { json: { state: result["ceus/status"].state, messages } };
-      if (key === "ceus/model" && method === "PUT") {
-        result["ceus/status"].state.selected_model = req.postDataJSON().model;
-        return { json: { ok: true, state: result["ceus/status"].state } };
-      }
       if (key === "ceus/chat" && method === "POST") {
-        const body = req.postDataJSON();
+        chatBody = req.postDataJSON();
+        const body = { ...chatBody, model: result["ceus/status"].default_model };
         const um = {
           id: messages.length + 1, conversation_id: "conv-1", role: "user", content: body.message,
           model: body.model, actual_model: null, status: "complete", error_code: null,
@@ -102,44 +111,29 @@ test("Ceus streams replies, switches models, saves memory, handles offline worke
         ].join("");
         return { status: 200, contentType: "text/event-stream", body: sse };
       }
-      if (key === "ceus/memory" && method === "GET") {
-        return { json: { items: memory, budget: { count: memory.length, max_count: 40, chars: memory.reduce((s, m) => s + m.content.length, 0), max_chars: 4000, max_item_chars: 400 } } };
-      }
-      if (key === "ceus/memory" && method === "POST") {
-        const item = { id: memory.length + 1, content: req.postDataJSON().content, category: req.postDataJSON().category, created_ts: new Date().toISOString(), created_ms: Date.now(), updated_ts: new Date().toISOString() };
-        memory.push(item);
-        return { json: { ok: true, item, budget: { count: memory.length, max_count: 40, chars: memory.reduce((s, m) => s + m.content.length, 0), max_chars: 4000, max_item_chars: 400 } } };
-      }
-      if (key.startsWith("ceus/memory/") && method === "DELETE") {
-        const id = Number(key.split("/").pop());
-        const idx = memory.findIndex(m => m.id === id);
-        if (idx >= 0) memory.splice(idx, 1);
-        return { json: { ok: true, budget: { count: memory.length, max_count: 40, chars: memory.reduce((s, m) => s + m.content.length, 0), max_chars: 4000, max_item_chars: 400 } } };
-      }
     },
   });
 
   await page.getByRole("button", { name: /Open Ceus assistant/ }).click();
   const dialog = page.getByRole("dialog", { name: "Ceus private assistant" });
-  await dialog.locator("#ceus-model").selectOption("gemini-4-hydrogen-xhigh");
   await dialog.locator("#ceus-input").fill("What failed in #35?");
   await dialog.getByRole("button", { name: "Send message" }).click();
   await expect(dialog.getByText("Checked #35: gateway request timed out.")).toBeVisible();
-  await expect(dialog.getByText("175 tok")).toBeVisible();
-
-  await dialog.getByRole("tab", { name: "Memory" }).click();
-  await dialog.locator("#ceus-mem-input").fill("Prefer Indonesian answers");
-  await dialog.getByRole("button", { name: "Save note" }).click();
-  await expect(dialog.getByText("Prefer Indonesian answers")).toBeVisible();
-  await dialog.getByRole("button", { name: "Delete memory note 1" }).click();
-  await expect(dialog.getByText("No saved notes")).toBeVisible();
+  expect(chatBody).toEqual({ message: "What failed in #35?", selected_event_id: null });
+  expect(requests.some(r => ["ceus/model","ceus/memory"].includes(r.key))).toBe(false);
+  await expect(dialog.getByText(/175 tok|Hydrogen|Helium/)).toHaveCount(0);
+  await page.reload();
+  await page.getByRole("button", { name: /Open Ceus assistant/ }).click();
+  await expect(dialog.getByText("Checked #35: gateway request timed out.")).toBeVisible();
+  await dialog.getByRole("button", { name: "New chat" }).click();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog.getByText("Checked #35: gateway request timed out.")).toBeVisible();
 
   offline = true;
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: /Open Ceus assistant/ }).click();
-  await dialog.getByRole("tab", { name: "Chat" }).click();
   await expect(dialog.getByText("Start muxceus-ceus.service to chat.")).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "Compact storage" })).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "Send message" })).toBeDisabled();
   await page.keyboard.press("Escape");
 
   await page.getByRole("button", { name: "Sign out" }).click();
@@ -271,6 +265,7 @@ test("Ceus uses named alert SSE for grouping, escalation, recovery, sticky contr
   }, baseAlert);
   const critToast = page.locator('.ceus-toast[data-severity="critical"]');
   await expect(critToast).toBeVisible();
+  await expect(page.locator(".ceus-fab .ceus-bot")).toHaveAttribute("data-mood", "concerned");
   await page.clock.runFor(9000);
   await expect(critToast).toBeVisible();
 
@@ -288,6 +283,7 @@ test("Ceus uses named alert SSE for grouping, escalation, recovery, sticky contr
   }, baseAlert);
   const recToast = page.locator('.ceus-toast[data-severity="recovery"]');
   await expect(recToast).toBeVisible();
+  await expect(page.locator(".ceus-fab .ceus-bot")).toHaveAttribute("data-mood", "happy");
   await expect(critToast).toHaveCount(0);
   await page.clock.runFor(8500);
   await expect(recToast).toHaveCount(0);
@@ -315,7 +311,8 @@ test("Ceus uses named alert SSE for grouping, escalation, recovery, sticky contr
   });
   await dialog.getByRole("button", { name: "Send message" }).click();
   await expect(dialog.getByRole("button", { name: "Stop response" })).toBeVisible();
-  await dialog.getByRole("tab", { name: "Alerts" }).click();
+  await expect(dialog.locator(".ceus-header .ceus-bot")).toHaveAttribute("data-mood", "thinking");
+  await dialog.getByRole("button", { name: /^Alerts/ }).click();
   await expect(dialog.getByText("Old dismissed alert")).toHaveCount(0);
   await dialog.getByLabel("Show dismissed").check();
   await expect(dialog.getByText("Old dismissed alert")).toBeVisible();
@@ -328,11 +325,50 @@ test("Ceus uses named alert SSE for grouping, escalation, recovery, sticky contr
     }));
   }, dismissedAlert);
   await expect(dialog.getByText("Old dismissed alert")).toHaveCount(0);
-  await dialog.getByRole("tab", { name: "Chat" }).click();
+  await dialog.getByRole("button", { name: "Back to chat" }).click();
   await expect(dialog.getByRole("button", { name: "Stop response" })).toBeVisible();
   expect(aborted).toBe(false);
   releaseChat();
   await expect(dialog.getByRole("button", { name: "Send message" })).toBeVisible();
+});
+
+test("Ceus follows the pointer and animates only when motion is allowed", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await mountConsole(page);
+  const bot = page.locator(".ceus-fab .ceus-bot");
+  await expect(bot.locator(".ceus-float")).toHaveCSS("animation-name", "ceus-hover");
+  await page.mouse.move(50, 50);
+  await expect.poll(() => bot.evaluate(node => parseFloat(node.style.getPropertyValue("--look-x")))).toBeLessThan(0);
+  await page.locator(".ceus-fab").click();
+  await expect(page.locator(".ceus-stage .mark-left")).toHaveCSS("animation-name", "ceus-unlock");
+  await expect(page.locator(".ceus-stage .mark-core")).toHaveCSS("animation-name", "ceus-lift");
+  await expect(page.locator(".ceus-header .ceus-face")).toHaveCSS("animation-name", "ceus-wake");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(page.locator(".ceus-stage .mark-core")).toHaveCSS("animation-name", "none");
+  await expect(page.locator(".ceus-header .ceus-face")).toHaveCSS("animation-name", "none");
+});
+
+test("Ceus displays formatted logs as text and keeps the composer usable on a narrow phone", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await mountConsole(page, {
+    override: ({ key }) => {
+      if (key === "ceus/history") return { json: { messages: [{
+        id: 1, role: "assistant", content: [
+          "### Service health", "**One warning**", "- Check `gateway`", "- See #15", "```log",
+          "<img src=x> " + "x".repeat(200), "```",
+        ].join("\n"),
+      }] }};
+    },
+  });
+  await page.locator(".ceus-fab").click();
+  const log = page.getByRole("log", { name: "Ceus conversation" });
+  await expect(log.locator("strong")).toHaveText("One warning");
+  await expect(log.getByRole("listitem")).toHaveCount(2);
+  await expect(log.locator("li code")).toHaveText("gateway");
+  await expect(log.locator("pre")).toContainText("<img src=x>");
+  await expect(log.locator("img")).toHaveCount(0);
+  expect(await log.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expect(page.getByLabel("Message Ceus")).toBeInViewport();
 });
 
 test("Ceus mobile viewport keeps launcher non-blocking and accessible", async ({ page }) => {
