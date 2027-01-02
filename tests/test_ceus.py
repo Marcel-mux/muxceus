@@ -22,6 +22,7 @@ from backend.ceus_context import (
     STANDARD_CONTEXT_CHARS,
     _collect_errors_context,
     _help_text,
+    _help_topics,
     _system_preamble,
     build_ceus_turn_payload,
     select_domains,
@@ -1147,10 +1148,10 @@ def test_ceus_prompt_routing_budgets_preservation_and_preamble(tmp_path, monkeyp
     assert "services" not in p_ov["services"]
     assert p_ov["host"]["host_telemetry"]["cpu_percent"] == 18.2
 
-    # 6. Help query keeps full _help_text() intact (no accidental str_cap cutting).
+    # 6. Help query keeps full _help_topics() intact under 4k budget (no accidental str_cap cutting).
     _, c_help, p_help = run_query("help")
     assert len(c_help) <= STANDARD_CONTEXT_CHARS
-    assert p_help["muxceus_help"] == _help_text()
+    assert p_help["muxceus_help"] == _help_topics()
 
     # 7. Explicit detail request preserves 12k budget and returns more rows than ordinary 4k mode.
     o_det, c_det, p_det = run_query("detail error terbaru secara lengkap")
@@ -1473,3 +1474,91 @@ def test_ceus_health_detail_collision_logs_scope_and_summary_safeguards(tmp_path
         )
         for forbidden in expect["forbidden"]:
             assert forbidden not in e2e["composed_prompt"], f"{name} e2e leaked {forbidden}"
+
+
+def test_ceus_muxceus_knowledge_base_and_concept_routing(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_mod, "ensure_data_dirs", lambda: None)
+    store_db = db_mod.Database(tmp_path / "kb.db")
+    cstore = CeusStore(store_db)
+
+    assert "muxceus_help" in _system_preamble()
+    assert "do not invent undocumented features" in _system_preamble().lower()
+    assert len(_help_topics()) == 16
+    for key, text in _help_topics().items():
+        assert len(text) <= 270, f"Topic {key!r} too close to 280-char str_cap: {len(text)}"
+
+    pure_concept_queries = (
+        "apa itu events",
+        "apa itu events?",
+        "what are events in muxceus",
+        "apa itu live feed?",
+        "apa itu alerts?",
+        "apa itu gateway di muxceus?",
+        "apa itu cached token?",
+        "apa itu rollback?",
+        "apa bedanya events dan alerts?",
+        "ceus itu apa?",
+        "apa fungsi menu control panel?",
+        "jelaskan seluruh mekanisme muxceus",
+        "how does muxceus retention work?",
+    )
+    for q in pure_concept_queries:
+        assert select_domains(q) == ["help"], f"Expected ['help'] for {q!r}"
+
+    # Mixed concept + live operational query attaches both help and telemetry domains.
+    mixed = select_domains("apa itu alerts dan ada alert aktif?")
+    assert "help" in mixed and "errors" in mixed
+
+    # Unrelated, vague, and live operational queries retain focused behavior.
+    for q in ("halo", "Ceus", "Muxceus", "dashboard", "jelaskan", "apa itu?"):
+        assert select_domains(q) == [], q
+    assert select_domains("jelaskan error terbaru") == ["errors"]
+    assert select_domains("apa itu error #42?") == ["event", "errors"]
+    assert select_domains("Ceus cek RAM VPS di dashboard") == ["host"]
+
+    def build_kb(q: str):
+        out = build_ceus_turn_payload(
+            prompt=q,
+            db=store_db,
+            store=cstore,
+            units_fn=lambda: [],
+            projects_fn=lambda d: {"summary": {}, "projects": []},
+            agents_fn=lambda d: {"days": d, "by_agent": [], "by_gateway": [], "by_model": []},
+            telemetry_fn=lambda: {"cpu_percent": 1.0},
+            snapshot_stats_fn=lambda: {},
+            discord_status_fn=None,
+        )
+        raw = out["composed_prompt"].split("<untrusted_muxceus_context>\n", 1)[1].split("\n</untrusted_muxceus_context>", 1)[0]
+        return out, raw, json.loads(raw)
+
+    # Full knowledge base stays strictly under 4k and survives redaction intact (no accidental truncation or redaction).
+    out_all, raw_all, parsed_all = build_kb("jelaskan seluruh mekanisme muxceus")
+    assert out_all["domains"] == ["help"]
+    assert len(raw_all) <= STANDARD_CONTEXT_CHARS
+    assert parsed_all["muxceus_help"] == _help_topics()
+    assert "[truncated" not in raw_all
+    assert "[REDACTED" not in raw_all
+    assert "truncated" not in parsed_all
+
+    # Targeted concept queries stay concise and include the exact related topics without dumping telemetry.
+    out_ev, raw_ev, parsed_ev = build_kb("apa itu events?")
+    assert out_ev["domains"] == ["help"]
+    assert len(raw_ev) <= 1200
+    assert {"architecture", "events", "event_fields", "live_feed"} == set(parsed_ev["muxceus_help"].keys())
+    assert "errors" not in parsed_ev and "services" not in parsed_ev
+
+    out_diff, _, parsed_diff = build_kb("apa bedanya events dan alerts?")
+    assert out_diff["domains"] == ["help"]
+    assert {"architecture", "events", "event_fields", "live_feed", "alerts"} == set(parsed_diff["muxceus_help"].keys())
+
+    out_ceus, _, parsed_ceus = build_kb("ceus itu apa?")
+    assert out_ceus["domains"] == ["help"]
+    assert {"architecture", "ceus", "alerts"} == set(parsed_ceus["muxceus_help"].keys())
+
+    out_tok, _, parsed_tok = build_kb("apa itu cached token?")
+    assert out_tok["domains"] == ["help"]
+    assert {"architecture", "agents_tokens"} == set(parsed_tok["muxceus_help"].keys())
+
+    out_rb, _, parsed_rb = build_kb("apa itu rollback?")
+    assert out_rb["domains"] == ["help"]
+    assert {"architecture", "files_rollback"} == set(parsed_rb["muxceus_help"].keys())
